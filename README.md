@@ -1,21 +1,19 @@
-
 <div align="center">
 
-# ShivaSparks
+<a href="https://github.com/ShivaSparks?tab=repositories">
+  <img src="./assets/bento.svg" alt="Shivanesvar KM (ShivaSparks) Bento Profile" width="100%" />
+</a>
 
-**GitHub Profile · Developer Dashboard**
+<br /><br />
 
-</div>
-
-<p align="center">
-  <img src="./github-bento.svg" width="100%" alt="GitHub Bento Dashboard"/>
-</p>
-
-<div align="center">
-
-[Repositories](https://github.com/ShivaSparks?tab=repositories) ·
-[Stars](https://github.com/ShivaSparks?tab=stars) ·
-[Followers](https://github.com/ShivaSparks?tab=followers) ·
-[Activity](https://github.com/ShivaSparks)
+<a href="https://github.com/ShivaSparks?tab=repositories">
+  <img src="https://img.shields.io/badge/Repositories-181A20?style=for-the-badge&logo=github&logoColor=FFF066" alt="Repositories" />
+</a>
+<a href="https://github.com/ShivaSparks?tab=stars">
+  <img src="https://img.shields.io/badge/Starred_Projects-181A20?style=for-the-badge&logo=githubsponsors&logoColor=F28B50" alt="Stars" />
+</a>
+<a href="https://github.com/ShivaSparks">
+  <img src="https://img.shields.io/badge/Connect-181A20?style=for-the-badge&logo=lightning&logoColor=6CE8B5" alt="Connect" />
+</a>
 
 </div>

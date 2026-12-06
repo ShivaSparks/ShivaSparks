@@ -1,0 +1,19 @@
+{
+  "username": "ShivaSparks",
+  "displayName": "Shivanesvar KM",
+  "bio": "CSE student who'd rather be at a hackathon than in class. Loves building things, exploring new tech, and turning random ideas into real projects.",
+  "ctaHeadline": "Got an idea? Don't let it rest.",
+  "ctaSubline": "Let's start building it.",
+  "ctaPill": "@ShivaSparks",
+  "ctaFooter": "CSE • Open to hackathons & collabs",
+  "avatarBadge": "10x • CSE",
+  "statusLabel": "ALWAYS SHIPPING",
+  "socials": [
+    { "label": "GitHub", "icon": "github", "url": "https://github.com/ShivaSparks" },
+    { "label": "LinkedIn", "icon": "linkedin", "url": "https://linkedin.com" },
+    { "label": "X", "icon": "x", "url": "https://x.com" },
+    { "label": "Code", "icon": "code", "url": "https://github.com/ShivaSparks?tab=repositories" },
+    { "label": "Email", "icon": "mail", "url": "mailto:hello@example.com" }
+  ],
+  "fallbackStack": ["JS", "PY", "TS", "C++", "HTML"]
+}

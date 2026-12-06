@@ -1,0 +1,45 @@
+name: Update Bento Profile
+
+on:
+  schedule:
+    - cron: "0 */12 * * *"
+  push:
+    branches:
+      - main
+      - master
+    paths-ignore:
+      - "assets/bento.svg"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-bento:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Generate Bento SVG with live GitHub data
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_USERNAME: ${{ github.repository_owner }}
+        run: node scripts/generate-bento.mjs
+
+      - name: Commit updated Bento SVG
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets/bento.svg
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update bento profile stats"
+            git push
+          else
+            echo "No changes to assets/bento.svg"
+          fi
