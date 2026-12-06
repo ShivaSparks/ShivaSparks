@@ -23,6 +23,8 @@ const LANG_META = {
   Solidity: { code: 'SOL', color: '#627EEA' },
 };
 
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
 function escapeXml(value = '') {
   return String(value)
     .replace(/&/g, '&amp;')
@@ -38,7 +40,7 @@ function truncate(text = '', maxLen = 20) {
   return `${str.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
 }
 
-function wrapText(text = '', maxChars = 42, maxLines = 4) {
+function wrapText(text = '', maxChars = 44, maxLines = 4) {
   const words = String(text).trim().split(/\s+/).filter(Boolean);
   const lines = [];
   let current = '';
@@ -55,8 +57,8 @@ function wrapText(text = '', maxChars = 42, maxLines = 4) {
   }
 
   if (current && lines.length < maxLines) {
-    const remainingStart = words.slice(lines.join(' ').split(/\s+/).filter(Boolean).length);
-    const tail = remainingStart.join(' ');
+    const usedCount = lines.join(' ').split(/\s+/).filter(Boolean).length;
+    const tail = words.slice(usedCount).join(' ');
     lines.push(tail.length > maxChars ? truncate(tail, maxChars) : tail);
   }
 
@@ -70,6 +72,21 @@ function formatCompact(num) {
   return String(n);
 }
 
+function formatRelativeTime(isoDate) {
+  if (!isoDate) return 'recently';
+  const diffMs = Date.now() - new Date(isoDate).getTime();
+  if (!Number.isFinite(diffMs) || diffMs < 0) return 'just now';
+  const mins = Math.floor(diffMs / 60_000);
+  if (mins < 60) return mins <= 1 ? 'just now' : `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  if (days < 30) return `${days}d ago`;
+  const months = Math.floor(days / 30);
+  if (months < 12) return `${months}mo ago`;
+  return `${Math.floor(months / 12)}y ago`;
+}
+
 function getLangMeta(name) {
   if (!name) return { code: 'CODE', color: '#9CA3AF' };
   if (LANG_META[name]) return LANG_META[name];
@@ -77,16 +94,93 @@ function getLangMeta(name) {
   return { code: short, color: '#A78BFA' };
 }
 
-function normalizeWeeks(weeks, targetWeeks = 18) {
-  const sliced = weeks.slice(-targetWeeks);
-  while (sliced.length < targetWeeks) {
-    sliced.unshift(Array.from({ length: 7 }, () => 0));
+function computeCalendarMetrics(days) {
+  const sorted = days.slice().sort((a, b) => a.date.localeCompare(b.date));
+  let activeDays = 0;
+  let peakDay = 0;
+  let longestStreak = 0;
+  let running = 0;
+
+  for (const d of sorted) {
+    if (d.count > 0 || d.level > 0) {
+      activeDays += 1;
+      running += 1;
+      if (running > longestStreak) longestStreak = running;
+      if (d.count > peakDay) peakDay = d.count;
+    } else {
+      running = 0;
+    }
   }
-  return sliced.map((week) => {
-    const days = week.slice(0, 7);
-    while (days.length < 7) days.push(0);
-    return days;
+
+  let currentStreak = 0;
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const d = sorted[i];
+    if (d.count > 0 || d.level > 0) {
+      currentStreak += 1;
+    } else if (i === sorted.length - 1) {
+      continue;
+    } else {
+      break;
+    }
+  }
+
+  const last7 = sorted.slice(-7);
+  const thisWeek = last7.reduce((sum, d) => sum + (d.count || 0), 0);
+
+  const weeks = [];
+  for (let i = 0; i < sorted.length; i += 7) {
+    weeks.push(sorted.slice(i, i + 7));
+  }
+  const trimmedWeeks = weeks.slice(-53);
+  while (trimmedWeeks.length < 53) {
+    trimmedWeeks.unshift(Array.from({ length: 7 }, () => ({ date: '', level: 0, count: 0 })));
+  }
+
+  const monthLabels = [];
+  let prevMonth = -1;
+  trimmedWeeks.forEach((week, idx) => {
+    const firstValid = week.find((d) => d.date);
+    if (!firstValid) return;
+    const monthIdx = Number(firstValid.date.slice(5, 7)) - 1;
+    if (monthIdx !== prevMonth && idx < 51) {
+      if (!monthLabels.length || idx - monthLabels[monthLabels.length - 1].col >= 3) {
+        monthLabels.push({ col: idx, label: MONTH_NAMES[monthIdx] || '' });
+      }
+      prevMonth = monthIdx;
+    }
   });
+
+  return {
+    weeks: trimmedWeeks,
+    monthLabels,
+    activeDays,
+    peakDay,
+    currentStreak,
+    longestStreak,
+    thisWeek,
+  };
+}
+
+function buildLanguageBreakdown(langBytesMap, fallbackStack = ['Python', 'HTML', 'JavaScript', 'TypeScript', 'C++']) {
+  const entries = [...langBytesMap.entries()].filter(([, bytes]) => bytes > 0).sort((a, b) => b[1] - a[1]);
+  const totalBytes = entries.reduce((sum, [, b]) => sum + b, 0);
+
+  if (!entries.length || totalBytes === 0) {
+    const defaults = fallbackStack.slice(0, 5);
+    const evenPct = Math.round(100 / defaults.length);
+    return defaults.map((name, idx) => ({
+      name,
+      pct: idx === 0 ? 100 - evenPct * (defaults.length - 1) : evenPct,
+      ...getLangMeta(name),
+    }));
+  }
+
+  const top = entries.slice(0, 5);
+  return top.map(([name, bytes]) => ({
+    name,
+    pct: Math.max(1, Math.round((bytes / totalBytes) * 1000) / 10),
+    ...getLangMeta(name),
+  }));
 }
 
 async function fetchAvatarDataUri(avatarUrl) {
@@ -102,6 +196,48 @@ async function fetchAvatarDataUri(avatarUrl) {
   }
 }
 
+async function fetchPublicContributions(username) {
+  try {
+    const res = await fetch(`https://github.com/users/${encodeURIComponent(username)}/contributions`, {
+      headers: { 'User-Agent': 'bento-readme-generator' },
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+
+    const totalMatch = html.match(/([\d,]+)\s+contributions?\s+in\s+the\s+last\s+year/i);
+    const totalContributions = totalMatch ? Number(totalMatch[1].replace(/,/g, '')) : 0;
+
+    const countById = new Map();
+    const tipRegex = /<tool-tip[^>]*for="([^"]+)"[^>]*>([^<]+)<\/tool-tip>/g;
+    let tipMatch;
+    while ((tipMatch = tipRegex.exec(html)) !== null) {
+      const id = tipMatch[1];
+      const text = tipMatch[2].trim();
+      const numMatch = text.match(/^(\d+)\s+contribution/i);
+      countById.set(id, numMatch ? Number(numMatch[1]) : 0);
+    }
+
+    const days = [];
+    const tdRegex = /<td[^>]*>/g;
+    let tdMatch;
+    while ((tdMatch = tdRegex.exec(html)) !== null) {
+      const tag = tdMatch[0];
+      const dateM = tag.match(/data-date="(\d{4}-\d{2}-\d{2})"/);
+      const levelM = tag.match(/data-level="(\d)"/);
+      if (!dateM || !levelM) continue;
+      const idM = tag.match(/id="([^"]+)"/);
+      const level = Number(levelM[1]);
+      const count = idM && countById.has(idM[1]) ? countById.get(idM[1]) : (level > 0 ? level : 0);
+      days.push({ date: dateM[1], level, count });
+    }
+
+    if (!days.length) return null;
+    return { totalContributions, ...computeCalendarMetrics(days) };
+  } catch {
+    return null;
+  }
+}
+
 async function fetchViaGraphQL(username, token) {
   const query = `
     query($login: String!) {
@@ -109,13 +245,21 @@ async function fetchViaGraphQL(username, token) {
         name
         login
         bio
+        location
+        company
+        createdAt
         avatarUrl(size: 460)
         followers { totalCount }
+        following { totalCount }
+        gists(privacy: PUBLIC) { totalCount }
+        organizations(first: 5) {
+          nodes { login }
+        }
         repositories(
           first: 100
           ownerAffiliations: OWNER
           privacy: PUBLIC
-          orderBy: { field: STARGAZERS, direction: DESC }
+          orderBy: { field: PUSHED_AT, direction: DESC }
         ) {
           totalCount
           nodes {
@@ -126,7 +270,7 @@ async function fetchViaGraphQL(username, token) {
             isFork
             pushedAt
             primaryLanguage { name color }
-            languages(first: 6, orderBy: { field: SIZE, direction: DESC }) {
+            languages(first: 8, orderBy: { field: SIZE, direction: DESC }) {
               edges {
                 size
                 node { name color }
@@ -141,6 +285,7 @@ async function fetchViaGraphQL(username, token) {
               description
               stargazerCount
               forkCount
+              pushedAt
               primaryLanguage { name color }
             }
           }
@@ -150,6 +295,8 @@ async function fetchViaGraphQL(username, token) {
             totalContributions
             weeks {
               contributionDays {
+                date
+                contributionCount
                 contributionLevel
               }
             }
@@ -169,10 +316,7 @@ async function fetchViaGraphQL(username, token) {
     body: JSON.stringify({ query, variables: { login: username } }),
   });
 
-  if (!res.ok) {
-    throw new Error(`GraphQL HTTP ${res.status}`);
-  }
-
+  if (!res.ok) throw new Error(`GraphQL HTTP ${res.status}`);
   const json = await res.json();
   if (json.errors?.length || !json.data?.user) {
     throw new Error(json.errors?.[0]?.message || 'GraphQL returned no user data');
@@ -181,48 +325,53 @@ async function fetchViaGraphQL(username, token) {
   const user = json.data.user;
   const repos = user.repositories.nodes || [];
   const totalStars = repos.reduce((sum, r) => sum + (r.stargazerCount || 0), 0);
+  const totalForks = repos.reduce((sum, r) => sum + (r.forkCount || 0), 0);
 
-  const langSizes = new Map();
+  const langBytes = new Map();
   for (const repo of repos) {
     if (repo.isFork) continue;
     for (const edge of repo.languages?.edges || []) {
       const langName = edge.node?.name;
       if (!langName) continue;
-      langSizes.set(langName, (langSizes.get(langName) || 0) + (edge.size || 0));
+      langBytes.set(langName, (langBytes.get(langName) || 0) + (edge.size || 0));
     }
   }
 
-  const topLanguages = [...langSizes.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 5)
-    .map(([name]) => name);
-
   const pinned = (user.pinnedItems?.nodes || []).filter((n) => n?.name);
-  const ownedNonForks = repos.filter((r) => !r.isFork && r.name.toLowerCase() !== username.toLowerCase());
-  const fallbackRepos = (ownedNonForks.length ? ownedNonForks : repos)
+  const nonProfileOwned = repos.filter((r) => !r.isFork && r.name.toLowerCase() !== username.toLowerCase());
+  const rankedRepos = (nonProfileOwned.length ? nonProfileOwned : repos)
     .slice()
     .sort((a, b) => (b.stargazerCount - a.stargazerCount) || new Date(b.pushedAt) - new Date(a.pushedAt));
 
   const featuredRepos = [...pinned];
-  for (const repo of fallbackRepos) {
+  for (const repo of rankedRepos) {
     if (featuredRepos.length >= 4) break;
-    if (!featuredRepos.some((r) => r.name === repo.name)) {
-      featuredRepos.push(repo);
+    if (!featuredRepos.some((r) => r.name === repo.name)) featuredRepos.push(repo);
+  }
+
+  const levelMap = { NONE: 0, FIRST_QUARTILE: 1, SECOND_QUARTILE: 2, THIRD_QUARTILE: 3, FOURTH_QUARTILE: 4 };
+  const days = [];
+  for (const w of user.contributionsCollection.contributionCalendar.weeks || []) {
+    for (const d of w.contributionDays || []) {
+      days.push({
+        date: d.date,
+        count: d.contributionCount || 0,
+        level: levelMap[d.contributionLevel] ?? 0,
+      });
     }
   }
 
-  const levelMap = {
-    NONE: 0,
-    FIRST_QUARTILE: 1,
-    SECOND_QUARTILE: 2,
-    THIRD_QUARTILE: 3,
-    FOURTH_QUARTILE: 4,
-  };
-
-  const cal = user.contributionsCollection.contributionCalendar;
-  const rawWeeks = (cal.weeks || []).map((w) =>
-    (w.contributionDays || []).map((d) => levelMap[d.contributionLevel] ?? 0)
-  );
+  const calMetrics = computeCalendarMetrics(days);
+  const recentRepos = repos
+    .slice()
+    .sort((a, b) => new Date(b.pushedAt) - new Date(a.pushedAt))
+    .slice(0, 4)
+    .map((r) => ({
+      action: r.name.toLowerCase() === username.toLowerCase() ? 'Updated profile' : 'Pushed to',
+      repo: r.name,
+      at: r.pushedAt,
+      color: r.primaryLanguage?.color || '#39D353',
+    }));
 
   const avatarDataUri = await fetchAvatarDataUri(user.avatarUrl);
 
@@ -231,61 +380,38 @@ async function fetchViaGraphQL(username, token) {
     username: user.login,
     name: user.name || user.login,
     bio: user.bio || '',
+    location: user.location || 'India',
+    joinedYear: user.createdAt ? new Date(user.createdAt).getUTCFullYear() : 2025,
+    orgs: (user.organizations?.nodes || []).map((o) => o.login),
     avatarDataUri,
     stats: {
       stars: totalStars,
-      contributions: cal.totalContributions || 0,
+      forks: totalForks,
+      contributions: user.contributionsCollection.contributionCalendar.totalContributions || 0,
       repos: user.repositories.totalCount || repos.length,
       followers: user.followers?.totalCount || 0,
+      following: user.following?.totalCount || 0,
+      gists: user.gists?.totalCount || 0,
+      activeDays: calMetrics.activeDays,
+      peakDay: calMetrics.peakDay,
+      currentStreak: calMetrics.currentStreak,
+      longestStreak: calMetrics.longestStreak,
+      thisWeek: calMetrics.thisWeek,
     },
-    topLanguages,
+    languages: buildLanguageBreakdown(langBytes),
     featuredRepos: featuredRepos.slice(0, 4).map((r) => ({
       name: r.name,
       description: r.description || 'Built on GitHub',
       stars: r.stargazerCount || 0,
       forks: r.forkCount || 0,
+      pushedAt: r.pushedAt,
       language: r.primaryLanguage?.name || 'Code',
       languageColor: r.primaryLanguage?.color || getLangMeta(r.primaryLanguage?.name).color,
     })),
-    weeks: normalizeWeeks(rawWeeks, 18),
+    recentActivity: recentRepos,
+    lastPushAt: repos[0]?.pushedAt || null,
+    calendar: calMetrics,
   };
-}
-
-async function fetchPublicContributions(username) {
-  try {
-    const res = await fetch(`https://github.com/users/${encodeURIComponent(username)}/contributions`, {
-      headers: { 'User-Agent': 'bento-readme-generator' },
-    });
-    if (!res.ok) return null;
-    const html = await res.text();
-
-    const totalMatch = html.match(/([\d,]+)\s+contributions?\s+in\s+the\s+last\s+year/i);
-    const total = totalMatch ? Number(totalMatch[1].replace(/,/g, '')) : 0;
-
-    const cells = [];
-    const cellRegex = /data-date="(\d{4}-\d{2}-\d{2})"[^>]*data-level="(\d)"|data-level="(\d)"[^>]*data-date="(\d{4}-\d{2}-\d{2})"/g;
-    let match;
-    while ((match = cellRegex.exec(html)) !== null) {
-      const date = match[1] || match[4];
-      const level = Number(match[2] ?? match[3] ?? 0);
-      cells.push({ date, level });
-    }
-
-    if (!cells.length) return null;
-    cells.sort((a, b) => a.date.localeCompare(b.date));
-
-    const weeks = [];
-    for (let i = 0; i < cells.length; i += 7) {
-      weeks.push(cells.slice(i, i + 7).map((c) => c.level));
-    }
-
-    return {
-      totalContributions: total,
-      weeks: normalizeWeeks(weeks, 18),
-    };
-  } catch {
-    return null;
-  }
 }
 
 async function fetchViaRest(username) {
@@ -299,110 +425,217 @@ async function fetchViaRest(username) {
   const user = await userRes.json();
 
   const reposRes = await fetch(
-    `https://api.github.com/users/${encodeURIComponent(username)}/repos?per_page=100&sort=updated`,
+    `https://api.github.com/users/${encodeURIComponent(username)}/repos?per_page=100&sort=pushed`,
     { headers }
   );
   const repos = reposRes.ok ? await reposRes.json() : [];
 
   const totalStars = repos.reduce((sum, r) => sum + (r.stargazers_count || 0), 0);
-  const langCounts = new Map();
-  for (const r of repos) {
-    if (r.fork || !r.language) continue;
-    langCounts.set(r.language, (langCounts.get(r.language) || 0) + 1);
-  }
-  const topLanguages = [...langCounts.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 5)
-    .map(([lang]) => lang);
+  const totalForks = repos.reduce((sum, r) => sum + (r.forks_count || 0), 0);
 
-  const owned = repos.filter((r) => !r.fork && r.name.toLowerCase() !== username.toLowerCase());
-  const sortedRepos = (owned.length ? owned : repos)
+  const nonForks = repos.filter((r) => !r.fork);
+  const langBytes = new Map();
+
+  await Promise.all(
+    nonForks.slice(0, 8).map(async (repo) => {
+      try {
+        const res = await fetch(repo.languages_url, { headers });
+        if (!res.ok) return;
+        const map = await res.json();
+        for (const [lang, bytes] of Object.entries(map)) {
+          langBytes.set(lang, (langBytes.get(lang) || 0) + bytes);
+        }
+      } catch {
+        // Ignore single repo language failure
+      }
+    })
+  );
+
+  if (!langBytes.size) {
+    for (const r of nonForks) {
+      if (r.language) langBytes.set(r.language, (langBytes.get(r.language) || 0) + 1);
+    }
+  }
+
+  const nonProfile = nonForks.filter((r) => r.name.toLowerCase() !== username.toLowerCase());
+  const ranked = (nonProfile.length ? nonProfile : repos)
     .slice()
     .sort((a, b) => (b.stargazers_count - a.stargazers_count) || new Date(b.pushed_at) - new Date(a.pushed_at));
 
-  const [contrib, avatarDataUri] = await Promise.all([
+  const [contrib, eventsRes, orgsRes, avatarDataUri] = await Promise.all([
     fetchPublicContributions(username),
+    fetch(`https://api.github.com/users/${encodeURIComponent(username)}/events/public?per_page=10`, { headers }).catch(() => null),
+    fetch(`https://api.github.com/users/${encodeURIComponent(username)}/orgs`, { headers }).catch(() => null),
     fetchAvatarDataUri(user.avatar_url),
   ]);
+
+  const events = eventsRes && eventsRes.ok ? await eventsRes.json() : [];
+  const orgs = orgsRes && orgsRes.ok ? await orgsRes.json() : [];
+
+  const recentActivity = [];
+  for (const ev of events) {
+    if (recentActivity.length >= 4) break;
+    const repoShort = ev.repo?.name?.split('/')[1] || ev.repo?.name || username;
+    let action = 'Activity in';
+    let color = '#3178C6';
+    if (ev.type === 'PushEvent') {
+      action = 'Pushed to';
+      color = '#26A641';
+    } else if (ev.type === 'CreateEvent') {
+      action = 'Created';
+      color = '#F28B50';
+    } else if (ev.type === 'PullRequestEvent') {
+      action = 'PR on';
+      color = '#A78BFA';
+    }
+    if (!recentActivity.some((item) => item.repo === repoShort && item.action === action)) {
+      recentActivity.push({ action, repo: repoShort, at: ev.created_at, color });
+    }
+  }
+
+  for (const r of repos) {
+    if (recentActivity.length >= 4) break;
+    if (!recentActivity.some((item) => item.repo === r.name)) {
+      recentActivity.push({
+        action: r.name.toLowerCase() === username.toLowerCase() ? 'Updated profile' : 'Pushed to',
+        repo: r.name,
+        at: r.pushed_at,
+        color: getLangMeta(r.language).color,
+      });
+    }
+  }
+
+  const calMetrics = contrib || computeCalendarMetrics([]);
 
   return {
     source: 'github-rest',
     username: user.login || username,
     name: user.name || username,
     bio: user.bio || '',
+    location: user.location || 'India',
+    joinedYear: user.created_at ? new Date(user.created_at).getUTCFullYear() : 2025,
+    orgs: orgs.map((o) => o.login),
     avatarDataUri,
     stats: {
       stars: totalStars,
+      forks: totalForks,
       contributions: contrib?.totalContributions ?? 0,
       repos: user.public_repos ?? repos.length,
       followers: user.followers ?? 0,
+      following: user.following ?? 0,
+      gists: user.public_gists ?? 0,
+      activeDays: calMetrics.activeDays,
+      peakDay: calMetrics.peakDay,
+      currentStreak: calMetrics.currentStreak,
+      longestStreak: calMetrics.longestStreak,
+      thisWeek: calMetrics.thisWeek,
     },
-    topLanguages,
-    featuredRepos: sortedRepos.slice(0, 4).map((r) => ({
+    languages: buildLanguageBreakdown(langBytes),
+    featuredRepos: ranked.slice(0, 4).map((r) => ({
       name: r.name,
       description: r.description || 'Built on GitHub',
       stars: r.stargazers_count || 0,
       forks: r.forks_count || 0,
+      pushedAt: r.pushed_at,
       language: r.language || 'Code',
       languageColor: getLangMeta(r.language).color,
     })),
-    weeks: contrib?.weeks ?? normalizeWeeks([], 18),
+    recentActivity,
+    lastPushAt: repos[0]?.pushed_at || null,
+    calendar: calMetrics,
   };
 }
 
 function buildOfflineFallback(config) {
-  const demoWeeks = Array.from({ length: 18 }, (_, col) =>
-    Array.from({ length: 7 }, (__, row) => ((col * 3 + row * 2) % 5))
-  );
+  const days = [];
+  const start = new Date('2025-12-07T00:00:00Z');
+  for (let i = 0; i < 365; i++) {
+    const dt = new Date(start.getTime() + i * 86_400_000);
+    const level = (i % 9 === 0 || i % 13 === 0) ? ((i % 4) + 1) : 0;
+    days.push({
+      date: dt.toISOString().slice(0, 10),
+      level,
+      count: level * 2,
+    });
+  }
+  const cal = computeCalendarMetrics(days);
 
   return {
     source: 'offline-preview',
     username: config.username,
     name: config.displayName || config.username,
     bio: config.bio || '',
+    location: 'India',
+    joinedYear: 2025,
+    orgs: ['10x'],
     avatarDataUri: null,
     stats: {
       stars: 24,
+      forks: 7,
       contributions: 312,
       repos: 18,
       followers: 15,
+      following: 12,
+      gists: 3,
+      activeDays: cal.activeDays,
+      peakDay: cal.peakDay,
+      currentStreak: cal.currentStreak,
+      longestStreak: cal.longestStreak,
+      thisWeek: cal.thisWeek,
     },
-    topLanguages: config.fallbackStack || ['JavaScript', 'Python', 'TypeScript', 'C++', 'HTML'],
+    languages: buildLanguageBreakdown(new Map([
+      ['Python', 48000],
+      ['HTML', 26000],
+      ['JavaScript', 14000],
+      ['TypeScript', 8000],
+      ['C++', 4000],
+    ])),
     featuredRepos: [
       {
-        name: 'hackathon-starter',
-        description: 'Rapid full-stack boilerplate for 24h hackathon sprints.',
-        stars: 12,
-        forks: 3,
-        language: 'TypeScript',
-        languageColor: '#3178C6',
-      },
-      {
-        name: 'smart-url-shortener',
-        description: 'Fast analytics-enabled link shortener API.',
-        stars: 7,
-        forks: 2,
-        language: 'JavaScript',
-        languageColor: '#F7DF1E',
-      },
-      {
-        name: 'algo-visualizer',
-        description: 'Interactive graph and sorting playground in the browser.',
+        name: 'JavaLevelAssignmentsSem3',
+        description: 'Structured Java coursework and OOP problem-solving labs.',
         stars: 5,
+        forks: 2,
+        pushedAt: new Date().toISOString(),
+        language: 'Java',
+        languageColor: '#ED8B00',
+      },
+      {
+        name: 'FloodFlow-Prototype',
+        description: 'Rapid flood prediction and monitoring prototype.',
+        stars: 4,
         forks: 1,
+        pushedAt: new Date().toISOString(),
         language: 'Python',
         languageColor: '#3776AB',
       },
       {
-        name: 'cloud-labs-notes',
-        description: 'CLI scripts and architecture notes for cloud labs.',
+        name: 'CottonFlow-night',
+        description: 'Night-shift textile workflow dashboard and telemetry.',
         stars: 3,
         forks: 1,
-        language: 'Shell',
-        languageColor: '#89E051',
+        pushedAt: new Date().toISOString(),
+        language: 'HTML',
+        languageColor: '#E34F26',
+      },
+      {
+        name: 'cottonflowns',
+        description: 'Automated monitoring tools for CottonFlow.',
+        stars: 2,
+        forks: 0,
+        pushedAt: new Date().toISOString(),
+        language: 'Python',
+        languageColor: '#3776AB',
       },
     ],
-    weeks: demoWeeks,
+    recentActivity: [
+      { action: 'Updated profile', repo: config.username, at: new Date().toISOString(), color: '#26A641' },
+      { action: 'Created', repo: 'JavaLevelAssignmentsSem3', at: new Date().toISOString(), color: '#F28B50' },
+      { action: 'Pushed to', repo: 'FloodFlow-Prototype', at: new Date().toISOString(), color: '#3776AB' },
+      { action: 'Pushed to', repo: 'CottonFlow-night', at: new Date().toISOString(), color: '#E34F26' },
+    ],
+    lastPushAt: new Date().toISOString(),
+    calendar: cal,
   };
 }
 
@@ -425,7 +658,7 @@ function renderSocialIcon(iconName, cx, cy) {
 function renderArrowBadge(cx, cy, strokeColor = '#141518') {
   return `
     <g>
-      <circle cx="${cx}" cy="${cy}" r="18" fill="none" stroke="${strokeColor}" stroke-width="1.4" opacity="0.85"/>
+      <circle cx="${cx}" cy="${cy}" r="17" fill="none" stroke="${strokeColor}" stroke-width="1.4" opacity="0.85"/>
       <path d="M ${cx - 4.5} ${cy + 4.5} L ${cx + 4.5} ${cy - 4.5} M ${cx - 1.5} ${cy - 4.5} L ${cx + 4.5} ${cy - 4.5} L ${cx + 4.5} ${cy + 1.5}" fill="none" stroke="${strokeColor}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
     </g>
   `;
@@ -437,42 +670,30 @@ function renderBentoSvg(data, config) {
 
   const displayName = config.displayName || data.name || data.username;
   const bioSource = config.bio || data.bio || 'Building cool things on GitHub.';
-  const bioLines = wrapText(bioSource, 43, 4);
+  const bioLines = wrapText(bioSource, 48, 4);
 
-  const stackItems = (data.topLanguages?.length ? data.topLanguages : config.fallbackStack || ['JS', 'PY', 'TS', 'C++', 'HTML']).slice(0, 5);
-  const seenCodes = new Set(stackItems.map((l) => getLangMeta(l).code));
-  const fallbackCandidates = [...(config.fallbackStack || ['JS', 'PY', 'TS', 'C++', 'HTML']), 'JS', 'TS', 'PY', 'C++', 'JAVA', 'GO', 'GIT'];
-  for (const candidate of fallbackCandidates) {
-    if (stackItems.length >= 5) break;
-    const code = getLangMeta(candidate).code;
-    if (!seenCodes.has(code)) {
-      seenCodes.add(code);
-      stackItems.push(candidate);
-    }
-  }
-
-  const contribColors = ['#262934', '#1E4D3B', '#2D8A62', '#46C98E', '#6CE8B5'];
-  let contribCellsSvg = '';
-  for (let col = 0; col < 18; col++) {
-    for (let row = 0; row < 7; row++) {
-      const level = data.weeks[col]?.[row] ?? 0;
-      const cellX = 367 + col * 15;
-      const cellY = 74 + row * 15;
-      contribCellsSvg += `<rect x="${cellX}" y="${cellY}" width="11" height="11" rx="3" fill="${contribColors[level] || contribColors[0]}"/>`;
+  const stackLangs = data.languages.slice(0, 5);
+  const seenCodes = new Set(stackLangs.map((l) => l.code));
+  for (const fallback of [...(config.fallbackStack || ['JS', 'PY', 'TS', 'C++', 'HTML']), 'JS', 'TS', 'PY', 'C++', 'JAVA', 'GO']) {
+    if (stackLangs.length >= 5) break;
+    const meta = getLangMeta(fallback);
+    if (!seenCodes.has(meta.code)) {
+      seenCodes.add(meta.code);
+      stackLangs.push({ name: fallback, pct: 0, ...meta });
     }
   }
 
   let stackTilesSvg = '';
-  stackItems.forEach((lang, idx) => {
-    const meta = getLangMeta(lang);
-    const tileX = 689 + idx * 54.5;
-    const tileY = 53;
-    const fontSize = meta.code.length >= 4 ? 11 : 13.5;
+  stackLangs.forEach((lang, idx) => {
+    const tileX = 721 + idx * 58;
+    const tileY = 47;
+    const fontSize = lang.code.length >= 4 ? 10.5 : 13;
     stackTilesSvg += `
       <g>
-        <rect x="${tileX}" y="${tileY}" width="44" height="44" rx="12" fill="#141518"/>
-        <circle cx="${tileX + 35}" cy="${tileY + 9}" r="3" fill="${meta.color}"/>
-        <text x="${tileX + 22}" y="${tileY + 27}" text-anchor="middle" font-family="${fontMono}" font-size="${fontSize}" font-weight="800" fill="#F9FAFB">${escapeXml(meta.code)}</text>
+        <rect x="${tileX}" y="${tileY}" width="48" height="55" rx="12" fill="#141518"/>
+        <circle cx="${tileX + 38}" cy="${tileY + 10}" r="3" fill="${escapeXml(lang.color)}"/>
+        <text x="${tileX + 24}" y="${tileY + 29}" text-anchor="middle" font-family="${fontMono}" font-size="${fontSize}" font-weight="800" fill="#F9FAFB">${escapeXml(lang.code)}</text>
+        <text x="${tileX + 24}" y="${tileY + 45}" text-anchor="middle" font-family="${fontSans}" font-size="9.5" font-weight="700" fill="#9CA3AF">${lang.pct ? `${Math.round(lang.pct)}%` : '—'}</text>
       </g>
     `;
   });
@@ -480,66 +701,131 @@ function renderBentoSvg(data, config) {
   const socials = (config.socials || []).slice(0, 5);
   let socialsSvg = '';
   socials.forEach((item, idx) => {
-    const cx = 711 + idx * 54.5;
-    const cy = 185;
+    const cx = 745 + idx * 58;
+    const cy = 181.5;
     socialsSvg += `
       <g>
-        <circle cx="${cx}" cy="${cy}" r="20" fill="#FFFFFF" fill-opacity="0.88"/>
+        <circle cx="${cx}" cy="${cy}" r="20" fill="#FFFFFF" fill-opacity="0.9"/>
         ${renderSocialIcon(item.icon, cx, cy)}
       </g>
     `;
   });
 
   const avatarContent = data.avatarDataUri
-    ? `<image href="${data.avatarDataUri}" x="27" y="247" width="226" height="206" preserveAspectRatio="xMidYMid slice" clip-path="url(#avatarClip)"/>`
+    ? `<image href="${data.avatarDataUri}" x="28" y="28" width="238" height="200" preserveAspectRatio="xMidYMid slice" clip-path="url(#avatarClip)"/>`
     : `
       <g clip-path="url(#avatarClip)">
-        <rect x="27" y="247" width="226" height="206" fill="#181A20"/>
-        <text x="48" y="305" font-family="${fontMono}" font-size="15" font-weight="700" fill="#A78BFA">main()</text>
-        <text x="48" y="328" font-family="${fontMono}" font-size="15" fill="#9CA3AF">{</text>
-        <text x="64" y="352" font-family="${fontMono}" font-size="15" fill="#F28B50">for(;;)</text>
-        <text x="64" y="375" font-family="${fontMono}" font-size="15" fill="#9CA3AF">{</text>
-        <text x="80" y="399" font-family="${fontMono}" font-size="14.5" font-weight="700" fill="#6CE8B5">printf(&quot;+1&quot;);</text>
-        <text x="64" y="422" font-family="${fontMono}" font-size="15" fill="#9CA3AF">}</text>
+        <rect x="28" y="28" width="238" height="200" fill="#181A20"/>
+        <text x="52" y="84" font-family="${fontMono}" font-size="15" font-weight="700" fill="#A78BFA">main()</text>
+        <text x="52" y="106" font-family="${fontMono}" font-size="15" fill="#9CA3AF">{</text>
+        <text x="68" y="129" font-family="${fontMono}" font-size="15" fill="#F28B50">for(;;)</text>
+        <text x="68" y="152" font-family="${fontMono}" font-size="15" fill="#9CA3AF">{</text>
+        <text x="84" y="175" font-family="${fontMono}" font-size="14.5" font-weight="700" fill="#6CE8B5">printf(&quot;+1&quot;);</text>
+        <text x="68" y="198" font-family="${fontMono}" font-size="15" fill="#9CA3AF">}</text>
       </g>
     `;
+
+  const ghGreens = ['#21262D', '#0E4429', '#006D32', '#26A641', '#39D353'];
+  let heatmapSvg = '';
+  data.calendar.weeks.forEach((week, col) => {
+    for (let row = 0; row < 7; row++) {
+      const day = week[row] || { level: 0 };
+      const cx = 74 + col * 11.15;
+      const cy = 307 + row * 12;
+      heatmapSvg += `<rect x="${cx.toFixed(1)}" y="${cy}" width="8.8" height="8.8" rx="2.2" fill="${ghGreens[day.level] || ghGreens[0]}"/>`;
+    }
+  });
+
+  const monthLabelsSvg = data.calendar.monthLabels
+    .map(
+      (m) =>
+        `<text x="${(74 + m.col * 11.15).toFixed(1)}" y="297" font-family="${fontSans}" font-size="9.5" font-weight="600" fill="#8B949E">${escapeXml(m.label)}</text>`
+    )
+    .join('\n    ');
+
+  let featuredGridSvg = '';
+  data.featuredRepos.slice(0, 4).forEach((repo, idx) => {
+    const col = idx % 2;
+    const row = Math.floor(idx / 2);
+    const mx = 44 + col * 150;
+    const my = 478 + row * 91;
+    featuredGridSvg += `
+      <g>
+        <rect x="${mx}" y="${my}" width="140" height="81" rx="14" fill="#181A20"/>
+        <text x="${mx + 12}" y="${my + 24}" font-family="${fontSans}" font-size="12" font-weight="700" fill="#F9FAFB">${escapeXml(truncate(repo.name, 16))}</text>
+        <text x="${mx + 12}" y="${my + 41}" font-family="${fontSans}" font-size="10" font-weight="500" fill="#9CA3AF">${escapeXml(truncate(repo.description, 20))}</text>
+        <circle cx="${mx + 16}" cy="${my + 62}" r="3.8" fill="${escapeXml(repo.languageColor)}"/>
+        <text x="${mx + 24}" y="${my + 65.5}" font-family="${fontSans}" font-size="10" font-weight="600" fill="#D1D5DB">${escapeXml(truncate(repo.language, 9))}</text>
+        <text x="${mx + 128}" y="${my + 65.5}" text-anchor="end" font-family="${fontSans}" font-size="10" font-weight="700" fill="#FFF066">★ ${formatCompact(repo.stars)}</text>
+      </g>
+    `;
+  });
 
   const spotlight = data.featuredRepos[0] || {
     name: data.username,
     description: 'Building open-source projects on GitHub.',
     stars: 0,
     forks: 0,
+    pushedAt: data.lastPushAt,
     language: 'Code',
     languageColor: '#72E8F8',
   };
-  const spotlightLines = wrapText(spotlight.description, 32, 2);
+  const spotlightLines = wrapText(spotlight.description, 34, 2);
 
-  let featuredGridSvg = '';
-  const miniCards = data.featuredRepos.slice(0, 4);
-  miniCards.forEach((repo, idx) => {
-    const col = idx % 2;
-    const row = Math.floor(idx / 2);
-    const mx = 43 + col * 142;
-    const my = 483 + row * 92;
-    featuredGridSvg += `
+  let activityRowsSvg = '';
+  data.recentActivity.slice(0, 4).forEach((ev, idx) => {
+    const ry = 516 + idx * 36;
+    activityRowsSvg += `
       <g>
-        <rect x="${mx}" y="${my}" width="132" height="82" rx="14" fill="#181A20"/>
-        <text x="${mx + 12}" y="${my + 26}" font-family="${fontSans}" font-size="12.5" font-weight="700" fill="#F9FAFB">${escapeXml(truncate(repo.name, 14))}</text>
-        <circle cx="${mx + 16}" cy="${my + 59}" r="4" fill="${escapeXml(repo.languageColor)}"/>
-        <text x="${mx + 25}" y="${my + 63}" font-family="${fontSans}" font-size="10.5" font-weight="600" fill="#9CA3AF">${escapeXml(truncate(repo.language, 10))}</text>
-        <text x="${mx + 120}" y="${my + 63}" text-anchor="end" font-family="${fontSans}" font-size="10.5" font-weight="700" fill="#FFF066">★ ${formatCompact(repo.stars)}</text>
+        <rect x="720" y="${ry - 16}" width="282" height="28" rx="9" fill="#EBE5DA"/>
+        <circle cx="734" cy="${ry - 2}" r="4" fill="${escapeXml(ev.color)}"/>
+        <text x="745" y="${ry + 2}" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#1C1917">${escapeXml(truncate(`${ev.action} ${ev.repo}`, 24))}</text>
+        <text x="992" y="${ry + 2}" text-anchor="end" font-family="${fontSans}" font-size="10" font-weight="600" fill="#78716C">${escapeXml(formatRelativeTime(ev.at))}</text>
       </g>
     `;
   });
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="700" viewBox="0 0 1000 700" role="img" aria-label="${escapeXml(displayName)} GitHub Bento Profile">
+  const barWidth = 282;
+  let barCursor = 720;
+  let langBarSegments = '';
+  const totalPct = data.languages.reduce((sum, l) => sum + l.pct, 0) || 100;
+  data.languages.forEach((lang, idx) => {
+    const segW = idx === data.languages.length - 1
+      ? Math.max(0, 720 + barWidth - barCursor)
+      : Math.max(6, Math.round((lang.pct / totalPct) * barWidth));
+    langBarSegments += `<rect x="${barCursor}" y="726" width="${segW}" height="12" fill="${escapeXml(lang.color)}"/>`;
+    barCursor += segW;
+  });
+
+  let langLegendSvg = '';
+  data.languages.slice(0, 4).forEach((lang, idx) => {
+    const col = idx % 2;
+    const row = Math.floor(idx / 2);
+    const lx = 720 + col * 145;
+    const ly = 762 + row * 28;
+    const shortLangName = lang.name === 'Jupyter Notebook' ? 'Jupyter' : lang.name;
+    langLegendSvg += `
+      <g>
+        <circle cx="${lx + 5}" cy="${ly - 4}" r="4.5" fill="${escapeXml(lang.color)}"/>
+        <text x="${lx + 15}" y="${ly}" font-family="${fontSans}" font-size="11.5" font-weight="600" fill="#E5E7EB">${escapeXml(truncate(shortLangName, 11))}</text>
+        <text x="${lx + 132}" y="${ly}" text-anchor="end" font-family="${fontMono}" font-size="11" font-weight="700" fill="#9CA3AF">${lang.pct}%</text>
+      </g>
+    `;
+  });
+
+  const orgText = data.orgs.length ? data.orgs.join(', ') : 'Independent';
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1050" height="890" viewBox="0 0 1050 890" role="img" aria-label="${escapeXml(displayName)} GitHub Bento Profile">
   <defs>
     <clipPath id="avatarClip">
-      <rect x="27" y="247" width="226" height="206" rx="24"/>
+      <rect x="28" y="28" width="238" height="200" rx="24"/>
     </clipPath>
-    <linearGradient id="avatarScrim" x1="0" y1="0.4" x2="0" y2="1">
+    <clipPath id="langBarClip">
+      <rect x="720" y="726" width="282" height="12" rx="6"/>
+    </clipPath>
+    <linearGradient id="avatarScrim" x1="0" y1="0.35" x2="0" y2="1">
       <stop offset="0%" stop-color="#111216" stop-opacity="0"/>
-      <stop offset="100%" stop-color="#111216" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#111216" stop-opacity="0.86"/>
     </linearGradient>
     <radialGradient id="spotlightGlow" cx="0.85" cy="0.2" r="0.75">
       <stop offset="0%" stop-color="#F28B50" stop-opacity="0.22"/>
@@ -547,128 +833,182 @@ function renderBentoSvg(data, config) {
     </radialGradient>
   </defs>
 
-  <!-- Outer Bento Frame -->
-  <rect x="6" y="6" width="988" height="688" rx="32" fill="#121318" stroke="#262832" stroke-width="1.5"/>
+  <!-- Outer Dark Bento Frame -->
+  <rect x="7" y="7" width="1036" height="876" rx="32" fill="#121318" stroke="#262832" stroke-width="1.5"/>
 
-  <!-- ROW 1, COL 1: Yellow CTA Card -->
+  <!-- ROW 1, COL 1: Avatar Card -->
   <g>
-    <rect x="27" y="27" width="306" height="206" rx="24" fill="#FFF066"/>
-    <text x="51" y="66" font-family="${fontSans}" font-size="16" font-weight="700" fill="#141518">${escapeXml(config.ctaHeadline)}</text>
-    <text x="51" y="90" font-family="${fontSans}" font-size="16" font-weight="700" fill="#141518">${escapeXml(config.ctaSubline)}</text>
-    <rect x="51" y="112" width="144" height="34" rx="17" fill="none" stroke="#141518" stroke-width="1.3" opacity="0.85"/>
-    <text x="123" y="133.5" text-anchor="middle" font-family="${fontSans}" font-size="12.5" font-weight="700" fill="#141518">${escapeXml(config.ctaPill)}</text>
-    <text x="51" y="205" font-family="${fontSans}" font-size="11.5" font-weight="600" fill="#141518" opacity="0.72">${escapeXml(config.ctaFooter)}</text>
-    ${renderArrowBadge(299, 199, '#141518')}
+    <rect x="28" y="28" width="238" height="200" rx="24" fill="#1B1D24" stroke="#2A2D38" stroke-width="1"/>
+    ${avatarContent}
+    <rect x="28" y="28" width="238" height="200" rx="24" fill="url(#avatarScrim)"/>
+    <rect x="42" y="42" width="112" height="24" rx="12" fill="#141518" fill-opacity="0.82" stroke="#FFFFFF" stroke-opacity="0.16"/>
+    <circle cx="55" cy="54" r="4" fill="#39D353"/>
+    <text x="64" y="58" font-family="${fontMono}" font-size="10.5" font-weight="700" fill="#F9FAFB">@${escapeXml(truncate(data.username, 12))}</text>
+    <rect x="42" y="190" width="84" height="24" rx="12" fill="#141518" fill-opacity="0.82" stroke="#FFFFFF" stroke-opacity="0.16"/>
+    <text x="84" y="206" text-anchor="middle" font-family="${fontSans}" font-size="10.5" font-weight="700" fill="#F9FAFB">${escapeXml(config.avatarBadge)}</text>
+    <text x="252" y="206" text-anchor="end" font-family="${fontSans}" font-size="10.5" font-weight="700" fill="#D1D5DB">Since ${data.joinedYear}</text>
   </g>
 
-  <!-- ROW 1, COL 2: Contribution Matrix Card -->
+  <!-- ROW 1, COL 2: Warm Orange Bio Card -->
   <g>
-    <rect x="347" y="27" width="306" height="206" rx="24" fill="#1B1D24" stroke="#2A2D38" stroke-width="1"/>
-    <text x="367" y="54" font-family="${fontSans}" font-size="10.5" font-weight="700" letter-spacing="1.2" fill="#9CA3AF">CONTRIBUTIONS</text>
-    <rect x="537" y="38" width="96" height="22" rx="11" fill="#252834"/>
-    <text x="585" y="52.5" text-anchor="middle" font-family="${fontSans}" font-size="10.5" font-weight="700" fill="#6CE8B5">${formatCompact(data.stats.contributions)} / yr</text>
-    ${contribCellsSvg}
-    <text x="367" y="213" font-family="${fontSans}" font-size="10.5" font-weight="600" fill="#7C8293">Last 18 weeks</text>
-    <text x="546" y="213" text-anchor="end" font-family="${fontSans}" font-size="10" font-weight="600" fill="#7C8293">Less</text>
-    <rect x="552" y="204.5" width="8" height="8" rx="2" fill="#262934"/>
-    <rect x="563" y="204.5" width="8" height="8" rx="2" fill="#1E4D3B"/>
-    <rect x="574" y="204.5" width="8" height="8" rx="2" fill="#2D8A62"/>
-    <rect x="585" y="204.5" width="8" height="8" rx="2" fill="#46C98E"/>
-    <rect x="596" y="204.5" width="8" height="8" rx="2" fill="#6CE8B5"/>
-    <text x="633" y="213" text-anchor="end" font-family="${fontSans}" font-size="10" font-weight="600" fill="#7C8293">More</text>
+    <rect x="280" y="28" width="406" height="200" rx="24" fill="#F28B50"/>
+    <text x="304" y="67" font-family="${fontSans}" font-size="24" font-weight="800" fill="#141518">${escapeXml(displayName)}</text>
+    ${renderArrowBadge(654, 59, '#141518')}
+    ${bioLines
+      .map(
+        (line, i) =>
+          `<text x="304" y="${96 + i * 20}" font-family="${fontSans}" font-size="13.5" font-weight="500" fill="#1A1B1F">${escapeXml(line)}</text>`
+      )
+      .join('\n    ')}
+    <rect x="304" y="182" width="136" height="28" rx="14" fill="#141518" fill-opacity="0.12"/>
+    <text x="372" y="200" text-anchor="middle" font-family="${fontSans}" font-size="11" font-weight="700" fill="#141518">⚡ Hackathon Builder</text>
+    <rect x="448" y="182" width="128" height="28" rx="14" fill="#141518" fill-opacity="0.12"/>
+    <text x="512" y="200" text-anchor="middle" font-family="${fontSans}" font-size="11" font-weight="700" fill="#141518">📦 ${data.stats.repos} Public Repos</text>
   </g>
 
-  <!-- ROW 1, COL 3A: Mint Green Tech Stack Card -->
+  <!-- ROW 1, COL 3A: Mint Green Stack & % Card -->
   <g>
-    <rect x="667" y="27" width="306" height="96" rx="20" fill="#6CE8B5"/>
+    <rect x="700" y="28" width="322" height="93" rx="20" fill="#6CE8B5"/>
     ${stackTilesSvg}
   </g>
 
   <!-- ROW 1, COL 3B: Sky Blue Socials Card -->
   <g>
-    <rect x="667" y="137" width="306" height="96" rx="20" fill="#6CB4F5"/>
+    <rect x="700" y="135" width="322" height="93" rx="20" fill="#6CB4F5"/>
     ${socialsSvg}
   </g>
 
-  <!-- ROW 2, COL 1: Avatar Card -->
+  <!-- ROW 2, COL 1-8: Full 53-Week Daily Contribution Green Thingy -->
   <g>
-    <rect x="27" y="247" width="226" height="206" rx="24" fill="#1B1D24" stroke="#2A2D38" stroke-width="1"/>
-    ${avatarContent}
-    <rect x="27" y="247" width="226" height="206" rx="24" fill="url(#avatarScrim)"/>
-    <rect x="43" y="411" width="92" height="26" rx="13" fill="#141518" fill-opacity="0.82" stroke="#FFFFFF" stroke-opacity="0.16"/>
-    <text x="89" y="428" text-anchor="middle" font-family="${fontSans}" font-size="11" font-weight="700" fill="#F9FAFB">${escapeXml(config.avatarBadge)}</text>
+    <rect x="28" y="242" width="658" height="206" rx="24" fill="#161B22" stroke="#2B313C" stroke-width="1"/>
+    <circle cx="50" cy="266" r="4.5" fill="#39D353"/>
+    <text x="62" y="270" font-family="${fontSans}" font-size="11" font-weight="800" letter-spacing="1.1" fill="#E5E7EB">DAILY CONTRIBUTION ACTIVITY</text>
+    <rect x="490" y="254" width="176" height="24" rx="12" fill="#0E4429"/>
+    <text x="578" y="270" text-anchor="middle" font-family="${fontSans}" font-size="11" font-weight="700" fill="#39D353">${formatCompact(data.stats.contributions)} contributions / yr</text>
+
+    ${monthLabelsSvg}
+    <text x="46" y="326" font-family="${fontSans}" font-size="9.5" font-weight="600" fill="#8B949E">Mon</text>
+    <text x="46" y="350" font-family="${fontSans}" font-size="9.5" font-weight="600" fill="#8B949E">Wed</text>
+    <text x="46" y="374" font-family="${fontSans}" font-size="9.5" font-weight="600" fill="#8B949E">Fri</text>
+    ${heatmapSvg}
+
+    <text x="46" y="427" font-family="${fontSans}" font-size="10.5" font-weight="600" fill="#8B949E">Active days: <tspan fill="#E5E7EB" font-weight="700">${data.stats.activeDays}</tspan>  ·  Peak day: <tspan fill="#39D353" font-weight="700">${data.stats.peakDay}</tspan>  ·  7d: <tspan fill="#E5E7EB" font-weight="700">${data.stats.thisWeek}</tspan></text>
+    <text x="574" y="427" text-anchor="end" font-family="${fontSans}" font-size="10" font-weight="600" fill="#8B949E">Less</text>
+    <rect x="580" y="418.5" width="8.5" height="8.5" rx="2" fill="#21262D"/>
+    <rect x="591" y="418.5" width="8.5" height="8.5" rx="2" fill="#0E4429"/>
+    <rect x="602" y="418.5" width="8.5" height="8.5" rx="2" fill="#006D32"/>
+    <rect x="613" y="418.5" width="8.5" height="8.5" rx="2" fill="#26A641"/>
+    <rect x="624" y="418.5" width="8.5" height="8.5" rx="2" fill="#39D353"/>
+    <text x="664" y="427" text-anchor="end" font-family="${fontSans}" font-size="10" font-weight="600" fill="#8B949E">More</text>
   </g>
 
-  <!-- ROW 2, COL 2: Warm Orange Bio Card -->
+  <!-- ROW 2, COL 9-12: Yellow CTA & Streaks Card -->
   <g>
-    <rect x="267" y="247" width="386" height="206" rx="24" fill="#F28B50"/>
-    <text x="293" y="289" font-family="${fontSans}" font-size="24" font-weight="800" fill="#141518">${escapeXml(displayName)}</text>
-    ${renderArrowBadge(621, 281, '#141518')}
-    ${bioLines
-      .map(
-        (line, i) =>
-          `<text x="293" y="${324 + i * 24}" font-family="${fontSans}" font-size="14.5" font-weight="500" fill="#1A1B1F">${escapeXml(line)}</text>`
-      )
-      .join('\n    ')}
+    <rect x="700" y="242" width="322" height="206" rx="24" fill="#FFF066"/>
+    <text x="724" y="278" font-family="${fontSans}" font-size="16" font-weight="800" fill="#141518">${escapeXml(config.ctaHeadline)}</text>
+    <text x="724" y="300" font-family="${fontSans}" font-size="15" font-weight="600" fill="#141518" opacity="0.85">${escapeXml(config.ctaSubline)}</text>
+
+    <rect x="724" y="320" width="132" height="58" rx="14" fill="#141518" fill-opacity="0.09"/>
+    <text x="736" y="339" font-family="${fontSans}" font-size="9.5" font-weight="800" letter-spacing="0.8" fill="#141518" opacity="0.72">CURRENT STREAK</text>
+    <text x="736" y="365" font-family="${fontSans}" font-size="20" font-weight="800" fill="#141518">${data.stats.currentStreak} ${data.stats.currentStreak === 1 ? 'day' : 'days'}</text>
+
+    <rect x="866" y="320" width="132" height="58" rx="14" fill="#141518" fill-opacity="0.09"/>
+    <text x="878" y="339" font-family="${fontSans}" font-size="9.5" font-weight="800" letter-spacing="0.8" fill="#141518" opacity="0.72">LONGEST STREAK</text>
+    <text x="878" y="365" font-family="${fontSans}" font-size="20" font-weight="800" fill="#141518">${data.stats.longestStreak} ${data.stats.longestStreak === 1 ? 'day' : 'days'}</text>
+
+    <rect x="724" y="396" width="176" height="32" rx="16" fill="none" stroke="#141518" stroke-width="1.3" opacity="0.85"/>
+    <text x="812" y="416" text-anchor="middle" font-family="${fontMono}" font-size="11" font-weight="700" fill="#141518">github.com/${escapeXml(truncate(data.username, 12))}</text>
+    ${renderArrowBadge(984, 412, '#141518')}
   </g>
 
-  <!-- ROW 2, COL 3: Dark Spotlight Repo Card -->
+  <!-- ROW 3, COL 1: Lavender 2x2 Featured Repositories -->
   <g>
-    <rect x="667" y="247" width="306" height="206" rx="24" fill="#1B1D24" stroke="#2A2D38" stroke-width="1"/>
-    <rect x="667" y="247" width="306" height="206" rx="24" fill="url(#spotlightGlow)"/>
-    <circle cx="691" cy="273" r="4.5" fill="#F28B50"/>
-    <circle cx="705" cy="273" r="4.5" fill="#FFF066"/>
-    <circle cx="719" cy="273" r="4.5" fill="#6CE8B5"/>
-    <text x="951" y="277" text-anchor="end" font-family="${fontSans}" font-size="10.5" font-weight="700" letter-spacing="1.1" fill="#F28B50">SPOTLIGHT</text>
-    <rect x="687" y="293" width="266" height="140" rx="16" fill="#13151B" stroke="#272A35" stroke-width="1"/>
-    <text x="705" y="324" font-family="${fontSans}" font-size="16" font-weight="800" fill="#F9FAFB">${escapeXml(truncate(spotlight.name, 22))}</text>
-    ${spotlightLines
-      .map(
-        (line, i) =>
-          `<text x="705" y="${350 + i * 19}" font-family="${fontSans}" font-size="12.5" font-weight="500" fill="#9CA3AF">${escapeXml(line)}</text>`
-      )
-      .join('\n    ')}
-    <circle cx="710" cy="408" r="4.5" fill="${escapeXml(spotlight.languageColor)}"/>
-    <text x="720" y="412" font-family="${fontSans}" font-size="11.5" font-weight="600" fill="#E5E7EB">${escapeXml(truncate(spotlight.language, 12))}</text>
-    <text x="892" y="412" text-anchor="end" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#FFF066">★ ${formatCompact(spotlight.stars)}</text>
-    <text x="935" y="412" text-anchor="end" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#9CA3AF">⑂ ${formatCompact(spotlight.forks)}</text>
-  </g>
-
-  <!-- ROW 3, COL 1: Lavender 2x2 Featured Repos Card -->
-  <g>
-    <rect x="27" y="467" width="306" height="206" rx="24" fill="#D1B3F8"/>
+    <rect x="28" y="462" width="322" height="204" rx="24" fill="#D1B3F8"/>
     ${featuredGridSvg}
   </g>
 
-  <!-- ROW 3, COL 2: Pure White Toggle / Status Card -->
+  <!-- ROW 3, COL 2: Dark Spotlight Repository -->
   <g>
-    <rect x="347" y="467" width="226" height="206" rx="24" fill="#FFFFFF"/>
-    <rect x="404" y="534" width="112" height="54" rx="27" fill="#1C1E26"/>
-    <circle cx="425" cy="552" r="1.6" fill="#9CA3AF" opacity="0.7"/>
-    <circle cx="439" cy="566" r="1.2" fill="#9CA3AF" opacity="0.5"/>
-    <circle cx="428" cy="573" r="1.4" fill="#9CA3AF" opacity="0.6"/>
-    <circle cx="448" cy="548" r="1.3" fill="#9CA3AF" opacity="0.6"/>
-    <circle cx="487" cy="561" r="19" fill="#FFFFFF"/>
-    <circle cx="480" cy="558" r="15" fill="#1C1E26"/>
-    <text x="460" y="622" text-anchor="middle" font-family="${fontSans}" font-size="10.5" font-weight="700" letter-spacing="1.4" fill="#6B7280">${escapeXml(config.statusLabel)}</text>
+    <rect x="364" y="462" width="322" height="204" rx="24" fill="#1B1D24" stroke="#2A2D38" stroke-width="1"/>
+    <rect x="364" y="462" width="322" height="204" rx="24" fill="url(#spotlightGlow)"/>
+    <circle cx="388" cy="487" r="4.5" fill="#F28B50"/>
+    <circle cx="402" cy="487" r="4.5" fill="#FFF066"/>
+    <circle cx="416" cy="487" r="4.5" fill="#6CE8B5"/>
+    <text x="664" y="491" text-anchor="end" font-family="${fontSans}" font-size="10.5" font-weight="800" letter-spacing="1.1" fill="#F28B50">TOP SPOTLIGHT</text>
+    <rect x="384" y="506" width="282" height="140" rx="16" fill="#13151B" stroke="#272A35" stroke-width="1"/>
+    <text x="402" y="536" font-family="${fontSans}" font-size="16" font-weight="800" fill="#F9FAFB">${escapeXml(truncate(spotlight.name, 24))}</text>
+    ${spotlightLines
+      .map(
+        (line, i) =>
+          `<text x="402" y="${562 + i * 19}" font-family="${fontSans}" font-size="12.5" font-weight="500" fill="#9CA3AF">${escapeXml(line)}</text>`
+      )
+      .join('\n    ')}
+    <circle cx="407" cy="622" r="4.5" fill="${escapeXml(spotlight.languageColor)}"/>
+    <text x="417" y="626" font-family="${fontSans}" font-size="11.5" font-weight="600" fill="#E5E7EB">${escapeXml(truncate(spotlight.language, 10))}</text>
+    <text x="530" y="626" font-family="${fontSans}" font-size="11" font-weight="600" fill="#7C8293">· ${escapeXml(formatRelativeTime(spotlight.pushedAt))}</text>
+    <text x="612" y="626" text-anchor="end" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#FFF066">★ ${formatCompact(spotlight.stars)}</text>
+    <text x="650" y="626" text-anchor="end" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#9CA3AF">⑂ ${formatCompact(spotlight.forks)}</text>
   </g>
 
-  <!-- ROW 3, COL 3: Electric Cyan 2x2 Stats Card -->
+  <!-- ROW 3, COL 3: Soft Cream Recent Activity Feed -->
   <g>
-    <rect x="587" y="467" width="386" height="206" rx="24" fill="#72E8F8"/>
-    ${renderArrowBadge(941, 499, '#141518')}
+    <rect x="700" y="462" width="322" height="204" rx="24" fill="#F6F2EA"/>
+    <text x="722" y="490" font-family="${fontSans}" font-size="10.5" font-weight="800" letter-spacing="1.1" fill="#57534E">RECENT ACTIVITY</text>
+    <rect x="918" y="474" width="84" height="22" rx="11" fill="#E7E0D4"/>
+    <text x="960" y="489" text-anchor="middle" font-family="${fontSans}" font-size="10" font-weight="700" fill="#44403C">Live Feed</text>
+    ${activityRowsSvg}
+  </g>
 
-    <text x="617" y="510" font-family="${fontSans}" font-size="13" font-weight="600" fill="#141518" opacity="0.82">Stars</text>
-    <text x="617" y="544" font-family="${fontSans}" font-size="30" font-weight="800" fill="#141518">${formatCompact(data.stats.stars)}</text>
+  <!-- ROW 4, COL 1: Electric Cyan 3x2 GitHub Telemetry -->
+  <g>
+    <rect x="28" y="680" width="406" height="182" rx="24" fill="#72E8F8"/>
+    ${renderArrowBadge(402, 712, '#141518')}
 
-    <text x="777" y="510" font-family="${fontSans}" font-size="13" font-weight="600" fill="#141518" opacity="0.82">Contribs</text>
-    <text x="777" y="544" font-family="${fontSans}" font-size="30" font-weight="800" fill="#141518">${formatCompact(data.stats.contributions)}</text>
+    <text x="56" y="718" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#141518" opacity="0.78">Total Stars</text>
+    <text x="56" y="748" font-family="${fontSans}" font-size="26" font-weight="800" fill="#141518">${formatCompact(data.stats.stars)}</text>
 
-    <text x="617" y="596" font-family="${fontSans}" font-size="13" font-weight="600" fill="#141518" opacity="0.82">Repositories</text>
-    <text x="617" y="630" font-family="${fontSans}" font-size="30" font-weight="800" fill="#141518">${formatCompact(data.stats.repos)}</text>
+    <text x="180" y="718" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#141518" opacity="0.78">Contributions</text>
+    <text x="180" y="748" font-family="${fontSans}" font-size="26" font-weight="800" fill="#141518">${formatCompact(data.stats.contributions)}</text>
 
-    <text x="777" y="596" font-family="${fontSans}" font-size="13" font-weight="600" fill="#141518" opacity="0.82">Followers</text>
-    <text x="777" y="630" font-family="${fontSans}" font-size="30" font-weight="800" fill="#141518">${formatCompact(data.stats.followers)}</text>
+    <text x="304" y="718" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#141518" opacity="0.78">Public Repos</text>
+    <text x="304" y="748" font-family="${fontSans}" font-size="26" font-weight="800" fill="#141518">${formatCompact(data.stats.repos)}</text>
+
+    <text x="56" y="798" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#141518" opacity="0.78">Total Forks</text>
+    <text x="56" y="828" font-family="${fontSans}" font-size="26" font-weight="800" fill="#141518">${formatCompact(data.stats.forks)}</text>
+
+    <text x="180" y="798" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#141518" opacity="0.78">Active Days</text>
+    <text x="180" y="828" font-family="${fontSans}" font-size="26" font-weight="800" fill="#141518">${formatCompact(data.stats.activeDays)}</text>
+
+    <text x="304" y="798" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#141518" opacity="0.78">Followers</text>
+    <text x="304" y="828" font-family="${fontSans}" font-size="26" font-weight="800" fill="#141518">${formatCompact(data.stats.followers)}</text>
+  </g>
+
+  <!-- ROW 4, COL 2: Pure White Moon Toggle & Coding Mode -->
+  <g>
+    <rect x="448" y="680" width="238" height="182" rx="24" fill="#FFFFFF"/>
+    <rect x="511" y="726" width="112" height="54" rx="27" fill="#1C1E26"/>
+    <circle cx="532" cy="744" r="1.6" fill="#9CA3AF" opacity="0.75"/>
+    <circle cx="546" cy="758" r="1.2" fill="#9CA3AF" opacity="0.55"/>
+    <circle cx="535" cy="765" r="1.4" fill="#9CA3AF" opacity="0.65"/>
+    <circle cx="555" cy="740" r="1.3" fill="#9CA3AF" opacity="0.65"/>
+    <circle cx="594" cy="753" r="19" fill="#FFFFFF"/>
+    <circle cx="587" cy="750" r="15" fill="#1C1E26"/>
+    <text x="567" y="810" text-anchor="middle" font-family="${fontSans}" font-size="10.5" font-weight="800" letter-spacing="1.4" fill="#374151">${escapeXml(config.statusLabel)}</text>
+    <text x="567" y="832" text-anchor="middle" font-family="${fontSans}" font-size="11" font-weight="600" fill="#6B7280">Last push: ${escapeXml(formatRelativeTime(data.lastPushAt))}</text>
+  </g>
+
+  <!-- ROW 4, COL 3: Dark Language Mix & Profile Meta -->
+  <g>
+    <rect x="700" y="680" width="322" height="182" rx="24" fill="#1B1D24" stroke="#2A2D38" stroke-width="1"/>
+    <text x="720" y="709" font-family="${fontSans}" font-size="10.5" font-weight="800" letter-spacing="1.1" fill="#9CA3AF">LANGUAGE MIX</text>
+    <text x="1002" y="709" text-anchor="end" font-family="${fontSans}" font-size="10.5" font-weight="700" fill="#6CE8B5">${data.languages.length} top langs</text>
+    <g clip-path="url(#langBarClip)">
+      ${langBarSegments}
+    </g>
+    ${langLegendSvg}
+    <line x1="720" y1="816" x2="1002" y2="816" stroke="#2A2D38" stroke-width="1"/>
+    <text x="720" y="840" font-family="${fontSans}" font-size="11" font-weight="600" fill="#9CA3AF">Following: <tspan fill="#F9FAFB" font-weight="700">${data.stats.following}</tspan>  ·  Gists: <tspan fill="#F9FAFB" font-weight="700">${data.stats.gists}</tspan></text>
+    <text x="1002" y="840" text-anchor="end" font-family="${fontSans}" font-size="11" font-weight="600" fill="#9CA3AF">Org: <tspan fill="#FFF066" font-weight="700">${escapeXml(truncate(orgText, 12))}</tspan></text>
   </g>
 </svg>
 `;
