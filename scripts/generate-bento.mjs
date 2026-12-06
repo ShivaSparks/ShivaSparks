@@ -40,7 +40,7 @@ function truncate(text = '', maxLen = 20) {
   return `${str.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
 }
 
-function wrapText(text = '', maxChars = 44, maxLines = 4) {
+function wrapText(text = '', maxChars = 48, maxLines = 4) {
   const words = String(text).trim().split(/\s+/).filter(Boolean);
   const lines = [];
   let current = '';
@@ -72,19 +72,21 @@ function formatCompact(num) {
   return String(n);
 }
 
-function formatRelativeTime(isoDate) {
-  if (!isoDate) return 'recently';
-  const diffMs = Date.now() - new Date(isoDate).getTime();
-  if (!Number.isFinite(diffMs) || diffMs < 0) return 'just now';
-  const mins = Math.floor(diffMs / 60_000);
-  if (mins < 60) return mins <= 1 ? 'just now' : `${mins}m ago`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
-  const days = Math.floor(hrs / 24);
-  if (days < 30) return `${days}d ago`;
-  const months = Math.floor(days / 30);
-  if (months < 12) return `${months}mo ago`;
-  return `${Math.floor(months / 12)}y ago`;
+// Stable date label (Today / Yesterday / MMM D) so scheduled workflows only commit when real activity happens
+function formatStableDate(isoDate) {
+  if (!isoDate) return 'Recent';
+  const target = new Date(isoDate);
+  if (Number.isNaN(target.getTime())) return 'Recent';
+
+  const now = new Date();
+  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const targetUtc = Date.UTC(target.getUTCFullYear(), target.getUTCMonth(), target.getUTCDate());
+  const diffDays = Math.round((todayUtc - targetUtc) / 86_400_000);
+
+  if (diffDays <= 0) return 'Today';
+  if (diffDays === 1) return 'Yesterday';
+  if (diffDays < 7) return `${diffDays}d ago`;
+  return `${MONTH_NAMES[target.getUTCMonth()]} ${target.getUTCDate()}`;
 }
 
 function getLangMeta(name) {
@@ -175,8 +177,7 @@ function buildLanguageBreakdown(langBytesMap, fallbackStack = ['Python', 'HTML',
     }));
   }
 
-  const top = entries.slice(0, 5);
-  return top.map(([name, bytes]) => ({
+  return entries.slice(0, 5).map(([name, bytes]) => ({
     name,
     pct: Math.max(1, Math.round((bytes / totalBytes) * 1000) / 10),
     ...getLangMeta(name),
@@ -428,32 +429,36 @@ async function fetchViaRest(username) {
     `https://api.github.com/users/${encodeURIComponent(username)}/repos?per_page=100&sort=pushed`,
     { headers }
   );
-  const repos = reposRes.ok ? await reposRes.json() : [];
+  if (!reposRes.ok) throw new Error(`REST repos HTTP ${reposRes.status}`);
+  const repos = await reposRes.json();
 
   const totalStars = repos.reduce((sum, r) => sum + (r.stargazers_count || 0), 0);
   const totalForks = repos.reduce((sum, r) => sum + (r.forks_count || 0), 0);
 
   const nonForks = repos.filter((r) => !r.fork);
   const langBytes = new Map();
+  const rateRemaining = Number(reposRes.headers.get('x-ratelimit-remaining') || 0);
 
-  await Promise.all(
-    nonForks.slice(0, 8).map(async (repo) => {
-      try {
-        const res = await fetch(repo.languages_url, { headers });
-        if (!res.ok) return;
-        const map = await res.json();
-        for (const [lang, bytes] of Object.entries(map)) {
-          langBytes.set(lang, (langBytes.get(lang) || 0) + bytes);
+  if (rateRemaining > 15) {
+    await Promise.all(
+      nonForks.slice(0, 8).map(async (repo) => {
+        try {
+          const res = await fetch(repo.languages_url, { headers });
+          if (!res.ok) return;
+          const map = await res.json();
+          for (const [lang, bytes] of Object.entries(map)) {
+            langBytes.set(lang, (langBytes.get(lang) || 0) + bytes);
+          }
+        } catch {
+          // Ignore single repo language failure
         }
-      } catch {
-        // Ignore single repo language failure
-      }
-    })
-  );
+      })
+    );
+  }
 
   if (!langBytes.size) {
     for (const r of nonForks) {
-      if (r.language) langBytes.set(r.language, (langBytes.get(r.language) || 0) + 1);
+      if (r.language) langBytes.set(r.language, (langBytes.get(r.language) || 0) + Math.max(1, r.size || 1));
     }
   }
 
@@ -658,7 +663,7 @@ function renderSocialIcon(iconName, cx, cy) {
 function renderArrowBadge(cx, cy, strokeColor = '#141518') {
   return `
     <g>
-      <circle cx="${cx}" cy="${cy}" r="17" fill="none" stroke="${strokeColor}" stroke-width="1.4" opacity="0.85"/>
+      <circle cx="${cx}" cy="${cy}" r="18" fill="none" stroke="${strokeColor}" stroke-width="1.4" opacity="0.85"/>
       <path d="M ${cx - 4.5} ${cy + 4.5} L ${cx + 4.5} ${cy - 4.5} M ${cx - 1.5} ${cy - 4.5} L ${cx + 4.5} ${cy - 4.5} L ${cx + 4.5} ${cy + 1.5}" fill="none" stroke="${strokeColor}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
     </g>
   `;
@@ -672,6 +677,7 @@ function renderBentoSvg(data, config) {
   const bioSource = config.bio || data.bio || 'Building cool things on GitHub.';
   const bioLines = wrapText(bioSource, 48, 4);
 
+  // Deduplicated 5 language tiles for Mint card
   const stackLangs = data.languages.slice(0, 5);
   const seenCodes = new Set(stackLangs.map((l) => l.code));
   for (const fallback of [...(config.fallbackStack || ['JS', 'PY', 'TS', 'C++', 'HTML']), 'JS', 'TS', 'PY', 'C++', 'JAVA', 'GO']) {
@@ -685,15 +691,15 @@ function renderBentoSvg(data, config) {
 
   let stackTilesSvg = '';
   stackLangs.forEach((lang, idx) => {
-    const tileX = 721 + idx * 58;
-    const tileY = 47;
-    const fontSize = lang.code.length >= 4 ? 10.5 : 13;
+    const tileX = 415 + idx * 59.5;
+    const tileY = 619;
+    const fontSize = lang.code.length >= 4 ? 11 : 13.5;
     stackTilesSvg += `
       <g>
-        <rect x="${tileX}" y="${tileY}" width="48" height="55" rx="12" fill="#141518"/>
-        <circle cx="${tileX + 38}" cy="${tileY + 10}" r="3" fill="${escapeXml(lang.color)}"/>
-        <text x="${tileX + 24}" y="${tileY + 29}" text-anchor="middle" font-family="${fontMono}" font-size="${fontSize}" font-weight="800" fill="#F9FAFB">${escapeXml(lang.code)}</text>
-        <text x="${tileX + 24}" y="${tileY + 45}" text-anchor="middle" font-family="${fontSans}" font-size="9.5" font-weight="700" fill="#9CA3AF">${lang.pct ? `${Math.round(lang.pct)}%` : '—'}</text>
+        <rect x="${tileX}" y="${tileY}" width="52" height="72" rx="14" fill="#141518"/>
+        <circle cx="${tileX + 41}" cy="${tileY + 11}" r="3.2" fill="${escapeXml(lang.color)}"/>
+        <text x="${tileX + 26}" y="${tileY + 37}" text-anchor="middle" font-family="${fontMono}" font-size="${fontSize}" font-weight="800" fill="#F9FAFB">${escapeXml(lang.code)}</text>
+        <text x="${tileX + 26}" y="${tileY + 58}" text-anchor="middle" font-family="${fontSans}" font-size="10.5" font-weight="700" fill="#9CA3AF">${lang.pct ? `${Math.round(lang.pct)}%` : '—'}</text>
       </g>
     `;
   });
@@ -701,66 +707,69 @@ function renderBentoSvg(data, config) {
   const socials = (config.socials || []).slice(0, 5);
   let socialsSvg = '';
   socials.forEach((item, idx) => {
-    const cx = 745 + idx * 58;
-    const cy = 181.5;
+    const cx = 876 + idx * 44.5;
+    const cy = 207.5;
     socialsSvg += `
       <g>
-        <circle cx="${cx}" cy="${cy}" r="20" fill="#FFFFFF" fill-opacity="0.9"/>
+        <circle cx="${cx}" cy="${cy}" r="18" fill="#FFFFFF" fill-opacity="0.92"/>
         ${renderSocialIcon(item.icon, cx, cy)}
       </g>
     `;
   });
 
   const avatarContent = data.avatarDataUri
-    ? `<image href="${data.avatarDataUri}" x="28" y="28" width="238" height="200" preserveAspectRatio="xMidYMid slice" clip-path="url(#avatarClip)"/>`
+    ? `<image href="${data.avatarDataUri}" x="29" y="29" width="342" height="232" preserveAspectRatio="xMidYMid slice" clip-path="url(#avatarClip)"/>`
     : `
       <g clip-path="url(#avatarClip)">
-        <rect x="28" y="28" width="238" height="200" fill="#181A20"/>
-        <text x="52" y="84" font-family="${fontMono}" font-size="15" font-weight="700" fill="#A78BFA">main()</text>
-        <text x="52" y="106" font-family="${fontMono}" font-size="15" fill="#9CA3AF">{</text>
-        <text x="68" y="129" font-family="${fontMono}" font-size="15" fill="#F28B50">for(;;)</text>
-        <text x="68" y="152" font-family="${fontMono}" font-size="15" fill="#9CA3AF">{</text>
-        <text x="84" y="175" font-family="${fontMono}" font-size="14.5" font-weight="700" fill="#6CE8B5">printf(&quot;+1&quot;);</text>
-        <text x="68" y="198" font-family="${fontMono}" font-size="15" fill="#9CA3AF">}</text>
+        <rect x="29" y="29" width="342" height="232" fill="#181A20"/>
+        <text x="64" y="96" font-family="${fontMono}" font-size="17" font-weight="700" fill="#A78BFA">main()</text>
+        <text x="64" y="122" font-family="${fontMono}" font-size="17" fill="#9CA3AF">{</text>
+        <text x="84" y="148" font-family="${fontMono}" font-size="17" fill="#F28B50">for(;;)</text>
+        <text x="84" y="174" font-family="${fontMono}" font-size="17" fill="#9CA3AF">{</text>
+        <text x="104" y="200" font-family="${fontMono}" font-size="16" font-weight="700" fill="#6CE8B5">printf(&quot;+1&quot;);</text>
+        <text x="84" y="226" font-family="${fontMono}" font-size="17" fill="#9CA3AF">}</text>
       </g>
     `;
 
+  // FULL-ROW 53-week GitHub green contribution heatmap
   const ghGreens = ['#21262D', '#0E4429', '#006D32', '#26A641', '#39D353'];
   let heatmapSvg = '';
   data.calendar.weeks.forEach((week, col) => {
     for (let row = 0; row < 7; row++) {
       const day = week[row] || { level: 0 };
-      const cx = 74 + col * 11.15;
-      const cy = 307 + row * 12;
-      heatmapSvg += `<rect x="${cx.toFixed(1)}" y="${cy}" width="8.8" height="8.8" rx="2.2" fill="${ghGreens[day.level] || ghGreens[0]}"/>`;
+      const cx = 104 + col * 18;
+      const cy = 358 + row * 18;
+      heatmapSvg += `<rect x="${cx}" y="${cy}" width="14" height="14" rx="3.5" fill="${ghGreens[day.level] || ghGreens[0]}"/>`;
     }
   });
 
   const monthLabelsSvg = data.calendar.monthLabels
     .map(
       (m) =>
-        `<text x="${(74 + m.col * 11.15).toFixed(1)}" y="297" font-family="${fontSans}" font-size="9.5" font-weight="600" fill="#8B949E">${escapeXml(m.label)}</text>`
+        `<text x="${104 + m.col * 18}" y="346" font-family="${fontSans}" font-size="11" font-weight="600" fill="#8B949E">${escapeXml(m.label)}</text>`
     )
     .join('\n    ');
 
+  // Featured 2x2 repositories (Row 5, Col 1 - Lavender, wide 522px!)
   let featuredGridSvg = '';
   data.featuredRepos.slice(0, 4).forEach((repo, idx) => {
     const col = idx % 2;
     const row = Math.floor(idx / 2);
-    const mx = 44 + col * 150;
-    const my = 478 + row * 91;
+    const mx = 49 + col * 246;
+    const my = 1061 + row * 106;
     featuredGridSvg += `
       <g>
-        <rect x="${mx}" y="${my}" width="140" height="81" rx="14" fill="#181A20"/>
-        <text x="${mx + 12}" y="${my + 24}" font-family="${fontSans}" font-size="12" font-weight="700" fill="#F9FAFB">${escapeXml(truncate(repo.name, 16))}</text>
-        <text x="${mx + 12}" y="${my + 41}" font-family="${fontSans}" font-size="10" font-weight="500" fill="#9CA3AF">${escapeXml(truncate(repo.description, 20))}</text>
-        <circle cx="${mx + 16}" cy="${my + 62}" r="3.8" fill="${escapeXml(repo.languageColor)}"/>
-        <text x="${mx + 24}" y="${my + 65.5}" font-family="${fontSans}" font-size="10" font-weight="600" fill="#D1D5DB">${escapeXml(truncate(repo.language, 9))}</text>
-        <text x="${mx + 128}" y="${my + 65.5}" text-anchor="end" font-family="${fontSans}" font-size="10" font-weight="700" fill="#FFF066">★ ${formatCompact(repo.stars)}</text>
+        <rect x="${mx}" y="${my}" width="236" height="96" rx="16" fill="#181A20"/>
+        <text x="${mx + 16}" y="${my + 29}" font-family="${fontSans}" font-size="14" font-weight="700" fill="#F9FAFB">${escapeXml(truncate(repo.name, 22))}</text>
+        <text x="${mx + 16}" y="${my + 50}" font-family="${fontSans}" font-size="11.5" font-weight="500" fill="#9CA3AF">${escapeXml(truncate(repo.description, 30))}</text>
+        <circle cx="${mx + 20}" cy="${my + 75}" r="4.2" fill="${escapeXml(repo.languageColor)}"/>
+        <text x="${mx + 30}" y="${my + 79}" font-family="${fontSans}" font-size="11" font-weight="600" fill="#D1D5DB">${escapeXml(truncate(repo.language, 12))}</text>
+        <text x="${mx + 220}" y="${my + 79}" text-anchor="end" font-family="${fontSans}" font-size="11" font-weight="700" fill="#FFF066">★ ${formatCompact(repo.stars)}</text>
       </g>
     `;
   });
 
+  // Spotlight repo (Row 4, Col 1 - 522px wide)
   const spotlight = data.featuredRepos[0] || {
     name: data.username,
     description: 'Building open-source projects on GitHub.',
@@ -770,30 +779,32 @@ function renderBentoSvg(data, config) {
     language: 'Code',
     languageColor: '#72E8F8',
   };
-  const spotlightLines = wrapText(spotlight.description, 34, 2);
+  const spotlightLines = wrapText(spotlight.description, 52, 2);
 
+  // Recent Activity rows (Row 4, Col 2 - 522px wide)
   let activityRowsSvg = '';
   data.recentActivity.slice(0, 4).forEach((ev, idx) => {
-    const ry = 516 + idx * 36;
+    const ry = 852 + idx * 41;
     activityRowsSvg += `
       <g>
-        <rect x="720" y="${ry - 16}" width="282" height="28" rx="9" fill="#EBE5DA"/>
-        <circle cx="734" cy="${ry - 2}" r="4" fill="${escapeXml(ev.color)}"/>
-        <text x="745" y="${ry + 2}" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#1C1917">${escapeXml(truncate(`${ev.action} ${ev.repo}`, 24))}</text>
-        <text x="992" y="${ry + 2}" text-anchor="end" font-family="${fontSans}" font-size="10" font-weight="600" fill="#78716C">${escapeXml(formatRelativeTime(ev.at))}</text>
+        <rect x="595" y="${ry - 18}" width="470" height="32" rx="11" fill="#EBE5DA"/>
+        <circle cx="613" cy="${ry - 2}" r="4.5" fill="${escapeXml(ev.color)}"/>
+        <text x="627" y="${ry + 2.5}" font-family="${fontSans}" font-size="13" font-weight="700" fill="#1C1917">${escapeXml(truncate(`${ev.action} ${ev.repo}`, 42))}</text>
+        <text x="1051" y="${ry + 2.5}" text-anchor="end" font-family="${fontSans}" font-size="11.5" font-weight="600" fill="#78716C">${escapeXml(formatStableDate(ev.at))}</text>
       </g>
     `;
   });
 
-  const barWidth = 282;
-  let barCursor = 720;
+  // Language Mix proportional bar (Row 3, Col 3)
+  const barWidth = 290;
+  let barCursor = 775;
   let langBarSegments = '';
   const totalPct = data.languages.reduce((sum, l) => sum + l.pct, 0) || 100;
   data.languages.forEach((lang, idx) => {
     const segW = idx === data.languages.length - 1
-      ? Math.max(0, 720 + barWidth - barCursor)
+      ? Math.max(0, 775 + barWidth - barCursor)
       : Math.max(6, Math.round((lang.pct / totalPct) * barWidth));
-    langBarSegments += `<rect x="${barCursor}" y="726" width="${segW}" height="12" fill="${escapeXml(lang.color)}"/>`;
+    langBarSegments += `<rect x="${barCursor}" y="608" width="${segW}" height="14" fill="${escapeXml(lang.color)}"/>`;
     barCursor += segW;
   });
 
@@ -801,27 +812,29 @@ function renderBentoSvg(data, config) {
   data.languages.slice(0, 4).forEach((lang, idx) => {
     const col = idx % 2;
     const row = Math.floor(idx / 2);
-    const lx = 720 + col * 145;
-    const ly = 762 + row * 28;
+    const lx = 775 + col * 150;
+    const ly = 656 + row * 34;
     const shortLangName = lang.name === 'Jupyter Notebook' ? 'Jupyter' : lang.name;
     langLegendSvg += `
       <g>
-        <circle cx="${lx + 5}" cy="${ly - 4}" r="4.5" fill="${escapeXml(lang.color)}"/>
-        <text x="${lx + 15}" y="${ly}" font-family="${fontSans}" font-size="11.5" font-weight="600" fill="#E5E7EB">${escapeXml(truncate(shortLangName, 11))}</text>
-        <text x="${lx + 132}" y="${ly}" text-anchor="end" font-family="${fontMono}" font-size="11" font-weight="700" fill="#9CA3AF">${lang.pct}%</text>
+        <circle cx="${lx + 6}" cy="${ly - 4}" r="5" fill="${escapeXml(lang.color)}"/>
+        <text x="${lx + 18}" y="${ly}" font-family="${fontSans}" font-size="12.5" font-weight="600" fill="#E5E7EB">${escapeXml(truncate(shortLangName, 11))}</text>
+        <text x="${lx + 138}" y="${ly}" text-anchor="end" font-family="${fontMono}" font-size="12" font-weight="700" fill="#9CA3AF">${lang.pct}%</text>
       </g>
     `;
   });
 
   const orgText = data.orgs.length ? data.orgs.join(', ') : 'Independent';
+  const streakLabel = `${data.stats.currentStreak} ${data.stats.currentStreak === 1 ? 'day' : 'days'}`;
+  const longestLabel = `${data.stats.longestStreak} ${data.stats.longestStreak === 1 ? 'day' : 'days'}`;
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="1050" height="890" viewBox="0 0 1050 890" role="img" aria-label="${escapeXml(displayName)} GitHub Bento Profile">
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="1312" viewBox="0 0 1120 1312" role="img" aria-label="${escapeXml(displayName)} GitHub Bento Profile">
   <defs>
     <clipPath id="avatarClip">
-      <rect x="28" y="28" width="238" height="200" rx="24"/>
+      <rect x="29" y="29" width="342" height="232" rx="26"/>
     </clipPath>
     <clipPath id="langBarClip">
-      <rect x="720" y="726" width="282" height="12" rx="6"/>
+      <rect x="775" y="608" width="290" height="14" rx="7"/>
     </clipPath>
     <linearGradient id="avatarScrim" x1="0" y1="0.35" x2="0" y2="1">
       <stop offset="0%" stop-color="#111216" stop-opacity="0"/>
@@ -834,181 +847,197 @@ function renderBentoSvg(data, config) {
   </defs>
 
   <!-- Outer Dark Bento Frame -->
-  <rect x="7" y="7" width="1036" height="876" rx="32" fill="#121318" stroke="#262832" stroke-width="1.5"/>
+  <rect x="5" y="5" width="1110" height="1302" rx="34" fill="#121318" stroke="#262832" stroke-width="1.5"/>
+
+  <!-- ================= ROW 1: HERO IDENTITY (4 | 5 | 3) ================= -->
 
   <!-- ROW 1, COL 1: Avatar Card -->
   <g>
-    <rect x="28" y="28" width="238" height="200" rx="24" fill="#1B1D24" stroke="#2A2D38" stroke-width="1"/>
+    <rect x="29" y="29" width="342" height="232" rx="26" fill="#1B1D24" stroke="#2A2D38" stroke-width="1"/>
     ${avatarContent}
-    <rect x="28" y="28" width="238" height="200" rx="24" fill="url(#avatarScrim)"/>
-    <rect x="42" y="42" width="112" height="24" rx="12" fill="#141518" fill-opacity="0.82" stroke="#FFFFFF" stroke-opacity="0.16"/>
-    <circle cx="55" cy="54" r="4" fill="#39D353"/>
-    <text x="64" y="58" font-family="${fontMono}" font-size="10.5" font-weight="700" fill="#F9FAFB">@${escapeXml(truncate(data.username, 12))}</text>
-    <rect x="42" y="190" width="84" height="24" rx="12" fill="#141518" fill-opacity="0.82" stroke="#FFFFFF" stroke-opacity="0.16"/>
-    <text x="84" y="206" text-anchor="middle" font-family="${fontSans}" font-size="10.5" font-weight="700" fill="#F9FAFB">${escapeXml(config.avatarBadge)}</text>
-    <text x="252" y="206" text-anchor="end" font-family="${fontSans}" font-size="10.5" font-weight="700" fill="#D1D5DB">Since ${data.joinedYear}</text>
+    <rect x="29" y="29" width="342" height="232" rx="26" fill="url(#avatarScrim)"/>
+    <rect x="47" y="47" width="124" height="26" rx="13" fill="#141518" fill-opacity="0.84" stroke="#FFFFFF" stroke-opacity="0.16"/>
+    <circle cx="61" cy="60" r="4.2" fill="#39D353"/>
+    <text x="72" y="64" font-family="${fontMono}" font-size="11.5" font-weight="700" fill="#F9FAFB">@${escapeXml(truncate(data.username, 12))}</text>
+    <rect x="47" y="218" width="92" height="26" rx="13" fill="#141518" fill-opacity="0.84" stroke="#FFFFFF" stroke-opacity="0.16"/>
+    <text x="93" y="235" text-anchor="middle" font-family="${fontSans}" font-size="11" font-weight="700" fill="#F9FAFB">${escapeXml(config.avatarBadge)}</text>
+    <text x="353" y="235" text-anchor="end" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#D1D5DB">Joined ${data.joinedYear}</text>
   </g>
 
   <!-- ROW 1, COL 2: Warm Orange Bio Card -->
   <g>
-    <rect x="280" y="28" width="406" height="200" rx="24" fill="#F28B50"/>
-    <text x="304" y="67" font-family="${fontSans}" font-size="24" font-weight="800" fill="#141518">${escapeXml(displayName)}</text>
-    ${renderArrowBadge(654, 59, '#141518')}
+    <rect x="389" y="29" width="432" height="232" rx="26" fill="#F28B50"/>
+    <text x="417" y="75" font-family="${fontSans}" font-size="27" font-weight="800" fill="#141518">${escapeXml(displayName)}</text>
+    ${renderArrowBadge(785, 65, '#141518')}
     ${bioLines
       .map(
         (line, i) =>
-          `<text x="304" y="${96 + i * 20}" font-family="${fontSans}" font-size="13.5" font-weight="500" fill="#1A1B1F">${escapeXml(line)}</text>`
+          `<text x="417" y="${110 + i * 23}" font-family="${fontSans}" font-size="15" font-weight="500" fill="#1A1B1F">${escapeXml(line)}</text>`
       )
       .join('\n    ')}
-    <rect x="304" y="182" width="136" height="28" rx="14" fill="#141518" fill-opacity="0.12"/>
-    <text x="372" y="200" text-anchor="middle" font-family="${fontSans}" font-size="11" font-weight="700" fill="#141518">⚡ Hackathon Builder</text>
-    <rect x="448" y="182" width="128" height="28" rx="14" fill="#141518" fill-opacity="0.12"/>
-    <text x="512" y="200" text-anchor="middle" font-family="${fontSans}" font-size="11" font-weight="700" fill="#141518">📦 ${data.stats.repos} Public Repos</text>
+    <rect x="417" y="209" width="150" height="30" rx="15" fill="#141518" fill-opacity="0.12"/>
+    <text x="492" y="228.5" text-anchor="middle" font-family="${fontSans}" font-size="12" font-weight="700" fill="#141518">⚡ Hackathon Builder</text>
+    <rect x="577" y="209" width="138" height="30" rx="15" fill="#141518" fill-opacity="0.12"/>
+    <text x="646" y="228.5" text-anchor="middle" font-family="${fontSans}" font-size="12" font-weight="700" fill="#141518">📦 ${data.stats.repos} Public Repos</text>
   </g>
 
-  <!-- ROW 1, COL 3A: Mint Green Stack & % Card -->
+  <!-- ROW 1, COL 3A: Pure White Moon Toggle Card -->
   <g>
-    <rect x="700" y="28" width="322" height="93" rx="20" fill="#6CE8B5"/>
-    ${stackTilesSvg}
+    <rect x="839" y="29" width="252" height="107" rx="22" fill="#FFFFFF"/>
+    <rect x="913" y="45" width="104" height="46" rx="23" fill="#1C1E26"/>
+    <circle cx="932" cy="60" r="1.6" fill="#9CA3AF" opacity="0.75"/>
+    <circle cx="945" cy="72" r="1.2" fill="#9CA3AF" opacity="0.55"/>
+    <circle cx="935" cy="79" r="1.4" fill="#9CA3AF" opacity="0.65"/>
+    <circle cx="954" cy="57" r="1.3" fill="#9CA3AF" opacity="0.65"/>
+    <circle cx="991" cy="68" r="16" fill="#FFFFFF"/>
+    <circle cx="985" cy="65.5" r="12.5" fill="#1C1E26"/>
+    <text x="965" y="117" text-anchor="middle" font-family="${fontSans}" font-size="10.5" font-weight="800" letter-spacing="1.4" fill="#374151">${escapeXml(config.statusLabel)} · ${escapeXml(formatStableDate(data.lastPushAt))}</text>
   </g>
 
   <!-- ROW 1, COL 3B: Sky Blue Socials Card -->
   <g>
-    <rect x="700" y="135" width="322" height="93" rx="20" fill="#6CB4F5"/>
+    <rect x="839" y="154" width="252" height="107" rx="22" fill="#6CB4F5"/>
     ${socialsSvg}
   </g>
 
-  <!-- ROW 2, COL 1-8: Full 53-Week Daily Contribution Green Thingy -->
+  <!-- ================= ROW 2: FULL-ROW CONTRIBUTION GREEN HEATMAP (12) ================= -->
   <g>
-    <rect x="28" y="242" width="658" height="206" rx="24" fill="#161B22" stroke="#2B313C" stroke-width="1"/>
-    <circle cx="50" cy="266" r="4.5" fill="#39D353"/>
-    <text x="62" y="270" font-family="${fontSans}" font-size="11" font-weight="800" letter-spacing="1.1" fill="#E5E7EB">DAILY CONTRIBUTION ACTIVITY</text>
-    <rect x="490" y="254" width="176" height="24" rx="12" fill="#0E4429"/>
-    <text x="578" y="270" text-anchor="middle" font-family="${fontSans}" font-size="11" font-weight="700" fill="#39D353">${formatCompact(data.stats.contributions)} contributions / yr</text>
+    <rect x="29" y="279" width="1062" height="252" rx="26" fill="#161B22" stroke="#2B313C" stroke-width="1"/>
+    <circle cx="57" cy="311" r="5" fill="#39D353"/>
+    <text x="72" y="315" font-family="${fontSans}" font-size="12.5" font-weight="800" letter-spacing="1.2" fill="#E5E7EB">DAILY CONTRIBUTION ACTIVITY</text>
+
+    <rect x="466" y="295" width="142" height="28" rx="14" fill="#21262D"/>
+    <text x="537" y="313" text-anchor="middle" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#F9FAFB">🔥 Streak: <tspan fill="#FFF066">${escapeXml(streakLabel)}</tspan></text>
+
+    <rect x="618" y="295" width="136" height="28" rx="14" fill="#21262D"/>
+    <text x="686" y="313" text-anchor="middle" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#F9FAFB">⚡ Best: <tspan fill="#72E8F8">${escapeXml(longestLabel)}</tspan></text>
+
+    <rect x="764" y="295" width="128" height="28" rx="14" fill="#21262D"/>
+    <text x="828" y="313" text-anchor="middle" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#F9FAFB">📅 Active: <tspan fill="#D1B3F8">${data.stats.activeDays}d</tspan></text>
+
+    <rect x="902" y="295" width="161" height="28" rx="14" fill="#0E4429"/>
+    <text x="982.5" y="313" text-anchor="middle" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#39D353">${formatCompact(data.stats.contributions)} contribs / yr</text>
 
     ${monthLabelsSvg}
-    <text x="46" y="326" font-family="${fontSans}" font-size="9.5" font-weight="600" fill="#8B949E">Mon</text>
-    <text x="46" y="350" font-family="${fontSans}" font-size="9.5" font-weight="600" fill="#8B949E">Wed</text>
-    <text x="46" y="374" font-family="${fontSans}" font-size="9.5" font-weight="600" fill="#8B949E">Fri</text>
+    <text x="57" y="387" font-family="${fontSans}" font-size="11" font-weight="600" fill="#8B949E">Mon</text>
+    <text x="57" y="423" font-family="${fontSans}" font-size="11" font-weight="600" fill="#8B949E">Wed</text>
+    <text x="57" y="459" font-family="${fontSans}" font-size="11" font-weight="600" fill="#8B949E">Fri</text>
     ${heatmapSvg}
 
-    <text x="46" y="427" font-family="${fontSans}" font-size="10.5" font-weight="600" fill="#8B949E">Active days: <tspan fill="#E5E7EB" font-weight="700">${data.stats.activeDays}</tspan>  ·  Peak day: <tspan fill="#39D353" font-weight="700">${data.stats.peakDay}</tspan>  ·  7d: <tspan fill="#E5E7EB" font-weight="700">${data.stats.thisWeek}</tspan></text>
-    <text x="574" y="427" text-anchor="end" font-family="${fontSans}" font-size="10" font-weight="600" fill="#8B949E">Less</text>
-    <rect x="580" y="418.5" width="8.5" height="8.5" rx="2" fill="#21262D"/>
-    <rect x="591" y="418.5" width="8.5" height="8.5" rx="2" fill="#0E4429"/>
-    <rect x="602" y="418.5" width="8.5" height="8.5" rx="2" fill="#006D32"/>
-    <rect x="613" y="418.5" width="8.5" height="8.5" rx="2" fill="#26A641"/>
-    <rect x="624" y="418.5" width="8.5" height="8.5" rx="2" fill="#39D353"/>
-    <text x="664" y="427" text-anchor="end" font-family="${fontSans}" font-size="10" font-weight="600" fill="#8B949E">More</text>
+    <text x="57" y="509" font-family="${fontSans}" font-size="11.5" font-weight="600" fill="#8B949E">Peak day: <tspan fill="#39D353" font-weight="700">${data.stats.peakDay} contributions</tspan>  ·  Last 7 days: <tspan fill="#E5E7EB" font-weight="700">${data.stats.thisWeek} contributions</tspan>  ·  Latest commit: <tspan fill="#E5E7EB" font-weight="700">${escapeXml(formatStableDate(data.lastPushAt))}</tspan></text>
+
+    <text x="944" y="509" text-anchor="end" font-family="${fontSans}" font-size="11" font-weight="600" fill="#8B949E">Less</text>
+    <rect x="953" y="499" width="12" height="12" rx="3" fill="#21262D"/>
+    <rect x="969" y="499" width="12" height="12" rx="3" fill="#0E4429"/>
+    <rect x="985" y="499" width="12" height="12" rx="3" fill="#006D32"/>
+    <rect x="1001" y="499" width="12" height="12" rx="3" fill="#26A641"/>
+    <rect x="1017" y="499" width="12" height="12" rx="3" fill="#39D353"/>
+    <text x="1063" y="509" text-anchor="end" font-family="${fontSans}" font-size="11" font-weight="600" fill="#8B949E">More</text>
   </g>
 
-  <!-- ROW 2, COL 9-12: Yellow CTA & Streaks Card -->
+  <!-- ================= ROW 3: CTA + STACK + LANGUAGE MIX (4 | 4 | 4) ================= -->
+
+  <!-- ROW 3, COL 1: Yellow CTA Card -->
   <g>
-    <rect x="700" y="242" width="322" height="206" rx="24" fill="#FFF066"/>
-    <text x="724" y="278" font-family="${fontSans}" font-size="16" font-weight="800" fill="#141518">${escapeXml(config.ctaHeadline)}</text>
-    <text x="724" y="300" font-family="${fontSans}" font-size="15" font-weight="600" fill="#141518" opacity="0.85">${escapeXml(config.ctaSubline)}</text>
-
-    <rect x="724" y="320" width="132" height="58" rx="14" fill="#141518" fill-opacity="0.09"/>
-    <text x="736" y="339" font-family="${fontSans}" font-size="9.5" font-weight="800" letter-spacing="0.8" fill="#141518" opacity="0.72">CURRENT STREAK</text>
-    <text x="736" y="365" font-family="${fontSans}" font-size="20" font-weight="800" fill="#141518">${data.stats.currentStreak} ${data.stats.currentStreak === 1 ? 'day' : 'days'}</text>
-
-    <rect x="866" y="320" width="132" height="58" rx="14" fill="#141518" fill-opacity="0.09"/>
-    <text x="878" y="339" font-family="${fontSans}" font-size="9.5" font-weight="800" letter-spacing="0.8" fill="#141518" opacity="0.72">LONGEST STREAK</text>
-    <text x="878" y="365" font-family="${fontSans}" font-size="20" font-weight="800" fill="#141518">${data.stats.longestStreak} ${data.stats.longestStreak === 1 ? 'day' : 'days'}</text>
-
-    <rect x="724" y="396" width="176" height="32" rx="16" fill="none" stroke="#141518" stroke-width="1.3" opacity="0.85"/>
-    <text x="812" y="416" text-anchor="middle" font-family="${fontMono}" font-size="11" font-weight="700" fill="#141518">github.com/${escapeXml(truncate(data.username, 12))}</text>
-    ${renderArrowBadge(984, 412, '#141518')}
+    <rect x="29" y="549" width="342" height="218" rx="26" fill="#FFF066"/>
+    <text x="57" y="596" font-family="${fontSans}" font-size="18.5" font-weight="800" fill="#141518">${escapeXml(config.ctaHeadline)}</text>
+    <text x="57" y="623" font-family="${fontSans}" font-size="17" font-weight="600" fill="#141518" opacity="0.86">${escapeXml(config.ctaSubline)}</text>
+    <rect x="57" y="652" width="194" height="36" rx="18" fill="none" stroke="#141518" stroke-width="1.4" opacity="0.85"/>
+    <text x="154" y="674.5" text-anchor="middle" font-family="${fontMono}" font-size="12" font-weight="700" fill="#141518">github.com/${escapeXml(truncate(data.username, 12))}</text>
+    <text x="57" y="736" font-family="${fontSans}" font-size="12" font-weight="600" fill="#141518" opacity="0.72">${escapeXml(config.ctaFooter)}</text>
+    ${renderArrowBadge(333, 728, '#141518')}
   </g>
 
-  <!-- ROW 3, COL 1: Lavender 2x2 Featured Repositories -->
+  <!-- ROW 3, COL 2: Mint Green Top Stack Card -->
   <g>
-    <rect x="28" y="462" width="322" height="204" rx="24" fill="#D1B3F8"/>
-    ${featuredGridSvg}
+    <rect x="389" y="549" width="342" height="218" rx="26" fill="#6CE8B5"/>
+    <text x="415" y="586" font-family="${fontSans}" font-size="11.5" font-weight="800" letter-spacing="1.2" fill="#141518" opacity="0.75">TOP TECH STACK</text>
+    <rect x="615" y="569" width="90" height="24" rx="12" fill="#141518" fill-opacity="0.12"/>
+    <text x="660" y="585" text-anchor="middle" font-family="${fontSans}" font-size="10.5" font-weight="700" fill="#141518">By Code Size</text>
+    ${stackTilesSvg}
+    <text x="415" y="734" font-family="${fontSans}" font-size="12" font-weight="600" fill="#141518" opacity="0.75">Primary stack across ${data.stats.repos} public repositories</text>
   </g>
 
-  <!-- ROW 3, COL 2: Dark Spotlight Repository -->
+  <!-- ROW 3, COL 3: Dark Language Mix Card -->
   <g>
-    <rect x="364" y="462" width="322" height="204" rx="24" fill="#1B1D24" stroke="#2A2D38" stroke-width="1"/>
-    <rect x="364" y="462" width="322" height="204" rx="24" fill="url(#spotlightGlow)"/>
-    <circle cx="388" cy="487" r="4.5" fill="#F28B50"/>
-    <circle cx="402" cy="487" r="4.5" fill="#FFF066"/>
-    <circle cx="416" cy="487" r="4.5" fill="#6CE8B5"/>
-    <text x="664" y="491" text-anchor="end" font-family="${fontSans}" font-size="10.5" font-weight="800" letter-spacing="1.1" fill="#F28B50">TOP SPOTLIGHT</text>
-    <rect x="384" y="506" width="282" height="140" rx="16" fill="#13151B" stroke="#272A35" stroke-width="1"/>
-    <text x="402" y="536" font-family="${fontSans}" font-size="16" font-weight="800" fill="#F9FAFB">${escapeXml(truncate(spotlight.name, 24))}</text>
-    ${spotlightLines
-      .map(
-        (line, i) =>
-          `<text x="402" y="${562 + i * 19}" font-family="${fontSans}" font-size="12.5" font-weight="500" fill="#9CA3AF">${escapeXml(line)}</text>`
-      )
-      .join('\n    ')}
-    <circle cx="407" cy="622" r="4.5" fill="${escapeXml(spotlight.languageColor)}"/>
-    <text x="417" y="626" font-family="${fontSans}" font-size="11.5" font-weight="600" fill="#E5E7EB">${escapeXml(truncate(spotlight.language, 10))}</text>
-    <text x="530" y="626" font-family="${fontSans}" font-size="11" font-weight="600" fill="#7C8293">· ${escapeXml(formatRelativeTime(spotlight.pushedAt))}</text>
-    <text x="612" y="626" text-anchor="end" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#FFF066">★ ${formatCompact(spotlight.stars)}</text>
-    <text x="650" y="626" text-anchor="end" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#9CA3AF">⑂ ${formatCompact(spotlight.forks)}</text>
-  </g>
-
-  <!-- ROW 3, COL 3: Soft Cream Recent Activity Feed -->
-  <g>
-    <rect x="700" y="462" width="322" height="204" rx="24" fill="#F6F2EA"/>
-    <text x="722" y="490" font-family="${fontSans}" font-size="10.5" font-weight="800" letter-spacing="1.1" fill="#57534E">RECENT ACTIVITY</text>
-    <rect x="918" y="474" width="84" height="22" rx="11" fill="#E7E0D4"/>
-    <text x="960" y="489" text-anchor="middle" font-family="${fontSans}" font-size="10" font-weight="700" fill="#44403C">Live Feed</text>
-    ${activityRowsSvg}
-  </g>
-
-  <!-- ROW 4, COL 1: Electric Cyan 3x2 GitHub Telemetry -->
-  <g>
-    <rect x="28" y="680" width="406" height="182" rx="24" fill="#72E8F8"/>
-    ${renderArrowBadge(402, 712, '#141518')}
-
-    <text x="56" y="718" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#141518" opacity="0.78">Total Stars</text>
-    <text x="56" y="748" font-family="${fontSans}" font-size="26" font-weight="800" fill="#141518">${formatCompact(data.stats.stars)}</text>
-
-    <text x="180" y="718" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#141518" opacity="0.78">Contributions</text>
-    <text x="180" y="748" font-family="${fontSans}" font-size="26" font-weight="800" fill="#141518">${formatCompact(data.stats.contributions)}</text>
-
-    <text x="304" y="718" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#141518" opacity="0.78">Public Repos</text>
-    <text x="304" y="748" font-family="${fontSans}" font-size="26" font-weight="800" fill="#141518">${formatCompact(data.stats.repos)}</text>
-
-    <text x="56" y="798" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#141518" opacity="0.78">Total Forks</text>
-    <text x="56" y="828" font-family="${fontSans}" font-size="26" font-weight="800" fill="#141518">${formatCompact(data.stats.forks)}</text>
-
-    <text x="180" y="798" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#141518" opacity="0.78">Active Days</text>
-    <text x="180" y="828" font-family="${fontSans}" font-size="26" font-weight="800" fill="#141518">${formatCompact(data.stats.activeDays)}</text>
-
-    <text x="304" y="798" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#141518" opacity="0.78">Followers</text>
-    <text x="304" y="828" font-family="${fontSans}" font-size="26" font-weight="800" fill="#141518">${formatCompact(data.stats.followers)}</text>
-  </g>
-
-  <!-- ROW 4, COL 2: Pure White Moon Toggle & Coding Mode -->
-  <g>
-    <rect x="448" y="680" width="238" height="182" rx="24" fill="#FFFFFF"/>
-    <rect x="511" y="726" width="112" height="54" rx="27" fill="#1C1E26"/>
-    <circle cx="532" cy="744" r="1.6" fill="#9CA3AF" opacity="0.75"/>
-    <circle cx="546" cy="758" r="1.2" fill="#9CA3AF" opacity="0.55"/>
-    <circle cx="535" cy="765" r="1.4" fill="#9CA3AF" opacity="0.65"/>
-    <circle cx="555" cy="740" r="1.3" fill="#9CA3AF" opacity="0.65"/>
-    <circle cx="594" cy="753" r="19" fill="#FFFFFF"/>
-    <circle cx="587" cy="750" r="15" fill="#1C1E26"/>
-    <text x="567" y="810" text-anchor="middle" font-family="${fontSans}" font-size="10.5" font-weight="800" letter-spacing="1.4" fill="#374151">${escapeXml(config.statusLabel)}</text>
-    <text x="567" y="832" text-anchor="middle" font-family="${fontSans}" font-size="11" font-weight="600" fill="#6B7280">Last push: ${escapeXml(formatRelativeTime(data.lastPushAt))}</text>
-  </g>
-
-  <!-- ROW 4, COL 3: Dark Language Mix & Profile Meta -->
-  <g>
-    <rect x="700" y="680" width="322" height="182" rx="24" fill="#1B1D24" stroke="#2A2D38" stroke-width="1"/>
-    <text x="720" y="709" font-family="${fontSans}" font-size="10.5" font-weight="800" letter-spacing="1.1" fill="#9CA3AF">LANGUAGE MIX</text>
-    <text x="1002" y="709" text-anchor="end" font-family="${fontSans}" font-size="10.5" font-weight="700" fill="#6CE8B5">${data.languages.length} top langs</text>
+    <rect x="749" y="549" width="342" height="218" rx="26" fill="#1B1D24" stroke="#2A2D38" stroke-width="1"/>
+    <text x="775" y="586" font-family="${fontSans}" font-size="11.5" font-weight="800" letter-spacing="1.2" fill="#9CA3AF">LANGUAGE MIX</text>
+    <text x="1065" y="586" text-anchor="end" font-family="${fontSans}" font-size="11.5" font-weight="700" fill="#6CE8B5">${data.languages.length} top langs</text>
     <g clip-path="url(#langBarClip)">
       ${langBarSegments}
     </g>
     ${langLegendSvg}
-    <line x1="720" y1="816" x2="1002" y2="816" stroke="#2A2D38" stroke-width="1"/>
-    <text x="720" y="840" font-family="${fontSans}" font-size="11" font-weight="600" fill="#9CA3AF">Following: <tspan fill="#F9FAFB" font-weight="700">${data.stats.following}</tspan>  ·  Gists: <tspan fill="#F9FAFB" font-weight="700">${data.stats.gists}</tspan></text>
-    <text x="1002" y="840" text-anchor="end" font-family="${fontSans}" font-size="11" font-weight="600" fill="#9CA3AF">Org: <tspan fill="#FFF066" font-weight="700">${escapeXml(truncate(orgText, 12))}</tspan></text>
+    <line x1="775" y1="712" x2="1065" y2="712" stroke="#2A2D38" stroke-width="1"/>
+    <text x="775" y="739" font-family="${fontSans}" font-size="11.5" font-weight="600" fill="#9CA3AF">Following: <tspan fill="#F9FAFB" font-weight="700">${data.stats.following}</tspan>  ·  Gists: <tspan fill="#F9FAFB" font-weight="700">${data.stats.gists}</tspan></text>
+    <text x="1065" y="739" text-anchor="end" font-family="${fontSans}" font-size="11.5" font-weight="600" fill="#9CA3AF">Org: <tspan fill="#FFF066" font-weight="700">${escapeXml(truncate(orgText, 12))}</tspan></text>
+  </g>
+
+  <!-- ================= ROW 4: SPOTLIGHT + RECENT ACTIVITY (6 | 6) ================= -->
+
+  <!-- ROW 4, COL 1: Dark Spotlight Repository -->
+  <g>
+    <rect x="29" y="785" width="522" height="238" rx="26" fill="#1B1D24" stroke="#2A2D38" stroke-width="1"/>
+    <rect x="29" y="785" width="522" height="238" rx="26" fill="url(#spotlightGlow)"/>
+    <circle cx="57" cy="814" r="5" fill="#F28B50"/>
+    <circle cx="73" cy="814" r="5" fill="#FFF066"/>
+    <circle cx="89" cy="814" r="5" fill="#6CE8B5"/>
+    <text x="523" y="818" text-anchor="end" font-family="${fontSans}" font-size="11.5" font-weight="800" letter-spacing="1.2" fill="#F28B50">TOP SPOTLIGHT REPO</text>
+
+    <rect x="55" y="838" width="470" height="158" rx="18" fill="#13151B" stroke="#272A35" stroke-width="1"/>
+    <text x="79" y="876" font-family="${fontSans}" font-size="20" font-weight="800" fill="#F9FAFB">${escapeXml(truncate(spotlight.name, 34))}</text>
+    ${spotlightLines
+      .map(
+        (line, i) =>
+          `<text x="79" y="${906 + i * 22}" font-family="${fontSans}" font-size="13.5" font-weight="500" fill="#9CA3AF">${escapeXml(line)}</text>`
+      )
+      .join('\n    ')}
+    <circle cx="84" cy="968" r="5" fill="${escapeXml(spotlight.languageColor)}"/>
+    <text x="96" y="972.5" font-family="${fontSans}" font-size="12.5" font-weight="600" fill="#E5E7EB">${escapeXml(truncate(spotlight.language, 14))}</text>
+    <text x="200" y="972.5" font-family="${fontSans}" font-size="12" font-weight="600" fill="#7C8293">· Updated ${escapeXml(formatStableDate(spotlight.pushedAt))}</text>
+    <text x="455" y="972.5" text-anchor="end" font-family="${fontSans}" font-size="12.5" font-weight="700" fill="#FFF066">★ ${formatCompact(spotlight.stars)}</text>
+    <text x="502" y="972.5" text-anchor="end" font-family="${fontSans}" font-size="12.5" font-weight="700" fill="#9CA3AF">⑂ ${formatCompact(spotlight.forks)}</text>
+  </g>
+
+  <!-- ROW 4, COL 2: Soft Cream Recent Activity Feed -->
+  <g>
+    <rect x="569" y="785" width="522" height="238" rx="26" fill="#F6F2EA"/>
+    <text x="595" y="818" font-family="${fontSans}" font-size="11.5" font-weight="800" letter-spacing="1.2" fill="#57534E">RECENT GITHUB ACTIVITY</text>
+    <rect x="977" y="800" width="88" height="24" rx="12" fill="#E7E0D4"/>
+    <text x="1021" y="816" text-anchor="middle" font-family="${fontSans}" font-size="10.5" font-weight="700" fill="#44403C">Auto Sync</text>
+    ${activityRowsSvg}
+  </g>
+
+  <!-- ================= ROW 5: FEATURED REPOS + GITHUB TELEMETRY (6 | 6) ================= -->
+
+  <!-- ROW 5, COL 1: Lavender 2x2 Featured Repositories -->
+  <g>
+    <rect x="29" y="1041" width="522" height="242" rx="26" fill="#D1B3F8"/>
+    ${featuredGridSvg}
+  </g>
+
+  <!-- ROW 5, COL 2: Electric Cyan 3x2 GitHub Telemetry -->
+  <g>
+    <rect x="569" y="1041" width="522" height="242" rx="26" fill="#72E8F8"/>
+    <text x="603" y="1077" font-family="${fontSans}" font-size="11.5" font-weight="800" letter-spacing="1.2" fill="#141518" opacity="0.72">GITHUB TELEMETRY</text>
+    ${renderArrowBadge(1053, 1076, '#141518')}
+
+    <text x="603" y="1116" font-family="${fontSans}" font-size="12.5" font-weight="700" fill="#141518" opacity="0.78">Total Stars</text>
+    <text x="603" y="1152" font-family="${fontSans}" font-size="32" font-weight="800" fill="#141518">${formatCompact(data.stats.stars)}</text>
+
+    <text x="765" y="1116" font-family="${fontSans}" font-size="12.5" font-weight="700" fill="#141518" opacity="0.78">Contributions</text>
+    <text x="765" y="1152" font-family="${fontSans}" font-size="32" font-weight="800" fill="#141518">${formatCompact(data.stats.contributions)}</text>
+
+    <text x="927" y="1116" font-family="${fontSans}" font-size="12.5" font-weight="700" fill="#141518" opacity="0.78">Public Repos</text>
+    <text x="927" y="1152" font-family="${fontSans}" font-size="32" font-weight="800" fill="#141518">${formatCompact(data.stats.repos)}</text>
+
+    <text x="603" y="1208" font-family="${fontSans}" font-size="12.5" font-weight="700" fill="#141518" opacity="0.78">Total Forks</text>
+    <text x="603" y="1244" font-family="${fontSans}" font-size="32" font-weight="800" fill="#141518">${formatCompact(data.stats.forks)}</text>
+
+    <text x="765" y="1208" font-family="${fontSans}" font-size="12.5" font-weight="700" fill="#141518" opacity="0.78">Active Days</text>
+    <text x="765" y="1244" font-family="${fontSans}" font-size="32" font-weight="800" fill="#141518">${formatCompact(data.stats.activeDays)}</text>
+
+    <text x="927" y="1208" font-family="${fontSans}" font-size="12.5" font-weight="700" fill="#141518" opacity="0.78">Followers</text>
+    <text x="927" y="1244" font-family="${fontSans}" font-size="32" font-weight="800" fill="#141518">${formatCompact(data.stats.followers)}</text>
   </g>
 </svg>
 `;

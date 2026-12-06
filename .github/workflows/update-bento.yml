@@ -2,17 +2,24 @@ name: Update Bento Profile
 
 on:
   schedule:
-    - cron: "0 */12 * * *"
+    - cron: "*/15 * * * *"
   push:
     branches:
       - main
       - master
     paths-ignore:
       - "assets/bento.svg"
+  repository_dispatch:
+    types:
+      - git-activity
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: bento-profile-update
+  cancel-in-progress: true
 
 jobs:
   build-bento:
